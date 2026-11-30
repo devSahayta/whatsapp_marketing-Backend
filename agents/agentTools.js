@@ -61,7 +61,7 @@ export const CAMPAIGN_TOOLS = [
   {
     name: "get_template_report",
     description:
-      "Template report: the user's Samvaadik WhatsApp templates with their LIVE status from Meta — APPROVED, PENDING (in review), REJECTED, PAUSED, DISABLED, etc. — with, for rejected/paused/disabled templates, the reason in plain words and how to fix it, plus Meta's quality rating. Use it whenever the user asks for a template report, the status of a template, or why a template was rejected/paused/disabled. Unlike list_templates, it includes rejected, paused and disabled templates. Always call it fresh; never answer template status from memory.",
+      "Template report: the user's Samvaadik WhatsApp templates and their status (a specific template asked for by name is checked live with Meta) — APPROVED, PENDING (in review), REJECTED, PAUSED, DISABLED, etc. — with, for rejected/paused/disabled templates, the reason in plain words and how to fix it, plus Meta's quality rating. Use it whenever the user asks for a template report, the status of a template, or why a template was rejected/paused/disabled. Unlike list_templates, it includes rejected, paused and disabled templates. Always call it fresh; never answer template status from memory.",
     input_schema: {
       type: "object",
       properties: {
@@ -75,6 +75,17 @@ export const CAMPAIGN_TOOLS = [
           enum: ["APPROVED", "PENDING", "REJECTED", "PAUSED", "DISABLED"],
           description:
             "Optional. Only return templates with this status (e.g. REJECTED when the user asks which templates were rejected).",
+        },
+        issue: {
+          type: "string",
+          enum: ["needs_attention", "media"],
+          description:
+            "Optional. 'media' = only templates whose media must be uploaded/re-uploaded or expires soon. 'needs_attention' = only templates with any problem.",
+        },
+        page: {
+          type: "integer",
+          description:
+            "Optional page number (10 templates per page). Use page+1 with the SAME other inputs when the user asks to see more.",
         },
       },
       required: [],
@@ -1128,25 +1139,50 @@ const QUALITY_NOTES = {
   UNKNOWN: "Not rated yet",
 };
 
-async function fetchTemplatesFromMeta(account) {
-  const all = [];
-  let url = `${TEMPLATE_GRAPH}/${account.waba_id}/message_templates`;
-  let params = {
-    fields: "id,name,status,category,language,rejected_reason,quality_score",
-    limit: 100,
-  };
-  // Up to 10 pages (1,000 templates) — plenty for any account
-  for (let page = 0; url && page < 10; page++) {
-    const resp = await axios.get(url, {
-      params,
-      headers: { Authorization: `Bearer ${account.system_user_access_token}` },
-      timeout: 20000,
-    });
-    all.push(...(resp.data?.data || []));
-    url = resp.data?.paging?.next || null;
-    params = undefined; // the "next" URL already carries the query
+// Live status of ONE template from Meta (by its Meta template id, ~0.5s).
+// Only used when the user asks about a specific template; the whole-account
+// report reads the saved status, which the template status webhook keeps
+// up to date.
+async function fetchTemplateFromMeta(account, templateId) {
+  const resp = await axios.get(`${TEMPLATE_GRAPH}/${templateId}`, {
+    params: {
+      fields: "id,name,status,category,language,rejected_reason,quality_score",
+    },
+    headers: { Authorization: `Bearer ${account.system_user_access_token}` },
+    timeout: 15000,
+  });
+  return resp.data;
+}
+
+// At most this many templates are checked live for one name search
+const MAX_LIVE_CHECKS = 3;
+
+// Supabase/PostgREST returns at most 1,000 rows per request — page through.
+async function fetchAllSavedTemplates(accountId) {
+  const PAGE = 1000;
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from("whatsapp_templates")
+      .select(
+        "wt_id, template_id, name, status, category, language, reason, header_format, media_id, is_carousel, card_count, carousel_media, created_at",
+      )
+      .eq("account_id", accountId)
+      .order("created_at", { ascending: false })
+      .range(from, from + PAGE - 1);
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE) break;
   }
-  return all;
+  return rows;
+}
+
+// Run async work over items in small batches (avoids hundreds of
+// simultaneous Supabase requests)
+async function inBatches(items, size, fn) {
+  for (let i = 0; i < items.length; i += size) {
+    await Promise.all(items.slice(i, i + size).map(fn));
+  }
 }
 
 async function getTemplateReport(userId, input = {}) {
@@ -1169,76 +1205,35 @@ async function getTemplateReport(userId, input = {}) {
       : null;
 
     // The report covers the templates saved in Samvaadik — the same ones the
-    // Templates page shows. (Templates that exist only on Meta, e.g. old test
-    // templates from before templates were saved, are left out.) Meta is
-    // only used to refresh each saved template's live status and reason.
-    const { data: saved, error: savedErr } = await supabase
-      .from("whatsapp_templates")
-      .select(
-        "wt_id, template_id, name, status, category, language, reason, header_format, media_id, is_carousel, card_count, carousel_media",
-      )
-      .eq("account_id", account.wa_id);
-    if (savedErr) return { error: savedErr.message };
-
-    let source = "meta";
-    let metaById = null;
+    // Templates page shows. Their status/reason are kept up to date by the
+    // template status webhook (handleTemplateStatusUpdate), so a whole-account
+    // report reads only the database. When the user asks about a specific
+    // template, that template is checked live with Meta (and the saved row
+    // corrected if a webhook was missed).
+    let saved;
     try {
-      if (!account.waba_id || !account.system_user_access_token) {
-        throw new Error("Account has no Meta credentials");
-      }
-      const metaTemplates = await fetchTemplatesFromMeta(account);
-      metaById = new Map(metaTemplates.map((t) => [String(t.id), t]));
-    } catch (metaErr) {
-      console.warn(
-        "[get_template_report] Meta fetch failed, using saved data:",
-        metaErr.response?.data?.error?.message || metaErr.message,
-      );
-      source = "saved";
+      saved = await fetchAllSavedTemplates(account.wa_id);
+    } catch (savedErr) {
+      return { error: savedErr.message };
     }
 
-    const syncUpdates = [];
-    let rows = (saved || []).map((s) => {
-      const savedStatus = String(s.status || "").toUpperCase() || "PENDING";
-      const meta = metaById && s.template_id
-        ? metaById.get(String(s.template_id))
-        : null;
-      const status = meta?.status || savedStatus;
-      // Meta's live reason first, then the one saved by the status webhook
-      const metaReason =
-        meta?.rejected_reason && meta.rejected_reason !== "NONE"
-          ? meta.rejected_reason
-          : null;
-      const reason = metaReason || s.reason || null;
-
-      // Keep saved data in sync (e.g. if a status webhook was missed)
-      if (meta && (s.status !== status || (metaReason && s.reason !== metaReason))) {
-        syncUpdates.push({
-          wt_id: s.wt_id,
-          patch: { status, ...(metaReason ? { reason: metaReason } : {}) },
-        });
-      }
-
-      return {
-        wt_id: s.wt_id,
-        name: s.name,
-        status,
-        category: meta?.category || s.category,
-        language: meta?.language || s.language,
-        rejected_reason: reason,
-        quality: meta?.quality_score?.score || null,
-        header_format: s.header_format,
-        media_id: s.media_id,
-        is_carousel: Boolean(s.is_carousel),
-        card_count: s.card_count,
-        carousel_media: Array.isArray(s.carousel_media) ? s.carousel_media : [],
-      };
-    });
-
-    await Promise.all(
-      syncUpdates.map(({ wt_id, patch }) =>
-        supabase.from("whatsapp_templates").update(patch).eq("wt_id", wt_id),
-      ),
-    );
+    let rows = (saved || []).map((s) => ({
+      wt_id: s.wt_id,
+      template_id: s.template_id,
+      name: s.name,
+      saved_status: s.status,
+      saved_reason: s.reason,
+      status: String(s.status || "").toUpperCase() || "PENDING",
+      category: s.category,
+      language: s.language,
+      rejected_reason: s.reason || null,
+      quality: null,
+      header_format: s.header_format,
+      media_id: s.media_id,
+      is_carousel: Boolean(s.is_carousel),
+      card_count: s.card_count,
+      carousel_media: Array.isArray(s.carousel_media) ? s.carousel_media : [],
+    }));
 
     if (search) {
       rows = rows.filter((r) => {
@@ -1247,14 +1242,66 @@ async function getTemplateReport(userId, input = {}) {
       });
     }
 
-    // Counts before the status filter, so the summary covers everything
-    const counts = {};
-    for (const r of rows) {
-      const s = r.status || "UNKNOWN";
-      counts[s] = (counts[s] || 0) + 1;
-    }
+    // ── Live check with Meta — only for a specific template ──
+    // "database": whole/filtered report from saved status
+    // "meta": the asked-about template(s) were checked live
+    // "saved_fallback": Meta could not be reached for them
+    let source = "database";
+    if (search && rows.length) {
+      const exact = rows.filter((r) =>
+        [search, searchKey].includes(String(r.name || "").toLowerCase()),
+      );
+      const toCheck = (exact.length ? exact : rows)
+        .filter((r) => r.template_id)
+        .slice(0, MAX_LIVE_CHECKS);
+      // Only check when the search points at a template or two — not when a
+      // short word matches dozens of names
+      if (toCheck.length && (exact.length || rows.length <= MAX_LIVE_CHECKS)) {
+        if (!account.system_user_access_token) {
+          source = "saved_fallback";
+        } else {
+          source = "meta";
+          await Promise.all(
+            toCheck.map(async (r) => {
+              try {
+                const meta = await fetchTemplateFromMeta(account, r.template_id);
+                const metaReason =
+                  meta?.rejected_reason && meta.rejected_reason !== "NONE"
+                    ? meta.rejected_reason
+                    : null;
+                if (meta?.status) r.status = meta.status;
+                if (meta?.category) r.category = meta.category;
+                if (meta?.language) r.language = meta.language;
+                if (metaReason) r.rejected_reason = metaReason;
+                r.quality = meta?.quality_score?.score || null;
+                r.live = true;
 
-    if (statusFilter) rows = rows.filter((r) => r.status === statusFilter);
+                // Correct the saved row if a status webhook was missed
+                const patch = {};
+                if (meta?.status && r.saved_status !== meta.status) {
+                  patch.status = meta.status;
+                }
+                if (metaReason && r.saved_reason !== metaReason) {
+                  patch.reason = metaReason;
+                }
+                if (Object.keys(patch).length) {
+                  await supabase
+                    .from("whatsapp_templates")
+                    .update(patch)
+                    .eq("wt_id", r.wt_id);
+                }
+              } catch (metaErr) {
+                console.warn(
+                  "[get_template_report] Meta check failed, using saved status:",
+                  metaErr.response?.data?.error?.message || metaErr.message,
+                );
+                source = "saved_fallback";
+              }
+            }),
+          );
+        }
+      }
+    }
 
     // ── Header media (saved in Samvaadik, expires 25 days after upload) ──
     // Only matters for templates that can still be sent (approved/pending).
@@ -1267,19 +1314,25 @@ async function getTemplateReport(userId, input = {}) {
       }
     }
     const uploadsById = new Map();
-    if (mediaIds.size) {
+    // Chunked so the request URL stays short even with hundreds of media ids
+    const idChunks = [];
+    const allIds = [...mediaIds];
+    for (let i = 0; i < allIds.length; i += 150) {
+      idChunks.push(allIds.slice(i, i + 150));
+    }
+    await inBatches(idChunks, 4, async (ids) => {
       const { data: uploads } = await supabase
         .from("whatsapp_media_uploads")
         .select("media_id, uploaded_at")
         .eq("account_id", account.wa_id)
-        .in("media_id", [...mediaIds]);
+        .in("media_id", ids);
       for (const u of uploads || []) {
         const prev = uploadsById.get(u.media_id);
         if (!prev || new Date(u.uploaded_at) > new Date(prev.uploaded_at)) {
           uploadsById.set(u.media_id, u);
         }
       }
-    }
+    });
     const mediaState = (mediaId) => {
       const u = mediaId ? uploadsById.get(mediaId) : null;
       if (!u) return { state: "missing" };
@@ -1329,6 +1382,44 @@ async function getTemplateReport(userId, input = {}) {
     }
     const needsMedia = (r) =>
       r.media && (r.media.state === "missing" || r.media.state === "expired" || r.media.state === "carousel_cards_need_media");
+    const needsAttentionRow = (r) =>
+      r.status !== "APPROVED" || needsMedia(r) || Boolean(r.media?.note);
+
+    // Summary over everything (after a name search, before other filters),
+    // so the counts are right no matter how many templates there are
+    const counts = {};
+    const attention = {
+      rejected: 0,
+      disabled: 0,
+      paused: 0,
+      pending: 0,
+      media_not_uploaded: 0,
+      media_expired: 0,
+      carousel_card_media: 0,
+      media_expiring_soon: 0,
+    };
+    for (const r of rows) {
+      const s = r.status || "UNKNOWN";
+      counts[s] = (counts[s] || 0) + 1;
+      if (s === "REJECTED") attention.rejected++;
+      if (s === "DISABLED") attention.disabled++;
+      if (s === "PAUSED") attention.paused++;
+      if (s === "PENDING") attention.pending++;
+      if (r.media?.state === "missing") attention.media_not_uploaded++;
+      if (r.media?.state === "expired") attention.media_expired++;
+      if (r.media?.state === "carousel_cards_need_media") attention.carousel_card_media++;
+      if (r.media?.state === "ready" && r.media.note) attention.media_expiring_soon++;
+    }
+
+    // Filters
+    const issue = input.issue ? String(input.issue).toLowerCase() : null;
+    if (statusFilter) rows = rows.filter((r) => r.status === statusFilter);
+    if (issue === "media") rows = rows.filter((r) => needsMedia(r) || r.media?.note);
+    // A whole-account report lists only what needs attention
+    const wholeReport = !search && !statusFilter && !issue;
+    if (wholeReport || issue === "needs_attention") {
+      rows = rows.filter(needsAttentionRow);
+    }
 
     const describe = (r) => {
       const out = {
@@ -1356,49 +1447,80 @@ async function getTemplateReport(userId, input = {}) {
           ? known.fix
           : "Review the wording, category and variables, then submit a corrected template with a new name. Full details are in WhatsApp Manager (business.facebook.com).";
       }
+      // Details Meta sent with the pause/disable (saved by the status webhook)
+      if (
+        (r.status === "PAUSED" || r.status === "DISABLED") &&
+        r.saved_reason &&
+        r.saved_reason !== "NONE"
+      ) {
+        out.meta_details = r.saved_reason;
+      }
       return out;
     };
 
     // Problems first, then pending, then approved
     const order = { REJECTED: 0, DISABLED: 1, PAUSED: 2, IN_APPEAL: 3, PENDING: 4 };
+    const isExact = (r) =>
+      search && [search, searchKey].includes(String(r.name || "").toLowerCase())
+        ? 0
+        : 1;
     rows.sort(
       (a, b) =>
+        isExact(a) - isExact(b) ||
         (order[a.status] ?? 9) - (order[b.status] ?? 9) ||
         String(a.name).localeCompare(String(b.name)),
     );
 
-    const needsAttention = rows.filter(
-      (r) => r.status !== "APPROVED" || needsMedia(r) || r.media?.note,
-    );
-    const approved = rows.filter((r) => r.status === "APPROVED");
-    const mediaNeeded = rows.filter(needsMedia);
-    // Full detail for one template / filtered lists; for a whole-account
-    // report keep approved ones to names only so the reply stays short.
-    const detailedAll = Boolean(search || statusFilter) || rows.length <= 15;
+    // Pages of 10 keep each reply short (a WhatsApp message stays readable)
+    const PAGE_SIZE = 10;
+    const totalMatching = rows.length;
+    const totalPages = Math.max(Math.ceil(totalMatching / PAGE_SIZE), 1);
+    const page = Math.min(Math.max(parseInt(input.page, 10) || 1, 1), totalPages);
+    const pageRows = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+
+    let message;
+    if (!totalMatching) {
+      message = search
+        ? `No template found matching "${input.template_name}".`
+        : statusFilter
+          ? `No ${statusFilter} templates.`
+          : issue === "media"
+            ? "No template needs media uploaded."
+            : total
+              ? `All ${total} templates are approved and ready — nothing needs attention.`
+              : "No templates found on this WhatsApp account.";
+    }
 
     return {
       source,
       source_note:
         source === "meta"
-          ? "Live from Meta."
-          : "Meta could not be reached, so this is the last saved status; rejection reasons may be missing.",
-      total: Object.values(counts).reduce((a, b) => a + b, 0),
+          ? "Checked live with Meta just now."
+          : source === "saved_fallback"
+            ? "Meta could not be reached, so this is the last saved status."
+            : "From Samvaadik's saved template status (updated automatically whenever Meta changes a status).",
+      total,
       counts,
-      media_reupload_needed: mediaNeeded.length,
-      templates: detailedAll
-        ? rows.slice(0, 50).map(describe)
-        : needsAttention.slice(0, 40).map(describe),
-      approved_names: detailedAll
-        ? undefined
-        : approved.slice(0, 40).map((r) => r.name),
-      more_approved: detailedAll ? undefined : Math.max(approved.length - 40, 0),
-      message: rows.length
-        ? undefined
-        : search
-          ? `No template found matching "${input.template_name}".`
-          : statusFilter
-            ? `No ${statusFilter} templates.`
-            : "No templates found on this WhatsApp account.",
+      attention_summary: attention,
+      media_reupload_needed:
+        attention.media_not_uploaded +
+        attention.media_expired +
+        attention.carousel_card_media,
+      listing: wholeReport
+        ? "templates that need attention"
+        : issue === "media"
+          ? "templates that need media"
+          : "matching templates",
+      page,
+      total_pages: totalPages,
+      total_matching: totalMatching,
+      showing: totalMatching
+        ? `${(page - 1) * PAGE_SIZE + 1}-${(page - 1) * PAGE_SIZE + pageRows.length} of ${totalMatching}`
+        : "0",
+      has_more: page < totalPages,
+      templates: pageRows.map(describe),
+      message,
     };
   } catch (err) {
     return { error: err.message };

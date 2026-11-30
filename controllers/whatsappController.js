@@ -148,13 +148,54 @@ async function forwardToApiWebhooks(account_id, payload) {
 const BUCKET_NAME = process.env.SUPABASE_BUCKET || "message_media";
 const TEMPLATE_URL = process.env.TEMPLATE_BASE_URL;
 
+// What to save in whatsapp_templates.reason for a template status webhook.
+// - REJECTED etc.: Meta's reason code as before (e.g. "INVALID_FORMAT").
+// - PAUSED: Meta sends no reason code; the details are in other_info
+//   ({ title: "FIRST_PAUSE" | "SECOND_PAUSE" | ..., description }).
+// - DISABLED: details in disable_info ({ disable_date }) and/or other_info.
+// Returns undefined when there is nothing to save, so the column is left
+// unchanged (same as before for events without a reason).
+const PAUSE_TITLES = {
+  FIRST_PAUSE: "Paused for the first time",
+  SECOND_PAUSE: "Paused for the second time",
+};
+
+function templateStatusReason(value) {
+  const code = value?.reason;
+  const hasCode = code && code !== "NONE";
+  const event = String(value?.event || "").toUpperCase();
+
+  if (event === "PAUSED" || event === "DISABLED") {
+    const parts = [];
+    const title = value?.other_info?.title;
+    const description = value?.other_info?.description;
+    if (title) parts.push(PAUSE_TITLES[title] || title);
+    if (description) parts.push(description);
+    const disableDate = value?.disable_info?.disable_date;
+    if (event === "DISABLED" && disableDate) {
+      const d = new Date(
+        typeof disableDate === "number" && disableDate < 1e12
+          ? disableDate * 1000
+          : disableDate,
+      );
+      parts.push(
+        `Disabled on ${Number.isNaN(d.getTime()) ? disableDate : d.toISOString().slice(0, 10)}`,
+      );
+    }
+    if (hasCode) parts.unshift(code);
+    if (parts.length) return parts.join(" — ").slice(0, 1000);
+  }
+
+  return code ?? undefined;
+}
+
 async function handleTemplateStatusUpdate(wabaId, value) {
   const templateId = value?.message_template_id?.toString();
   const templateName = value?.message_template_name;
   const language = value?.message_template_language;
   const status = value?.event;
   const category = value?.message_template_category;
-  const reason = value?.reason;
+  const reason = templateStatusReason(value);
 
   if (!wabaId || !templateId || !templateName || !status) {
     console.warn("Template status webhook missing required fields", {
