@@ -1118,6 +1118,9 @@ const STATUS_NOTES = {
   LIMIT_EXCEEDED: "The account's template limit was reached.",
 };
 
+const MEDIA_HEADER_TYPES = ["IMAGE", "VIDEO", "DOCUMENT"];
+const MEDIA_EXPIRY_DAYS = 25; // same rule as checkMediaValidity / Templates page
+
 const QUALITY_NOTES = {
   GREEN: "High",
   YELLOW: "Medium",
@@ -1171,7 +1174,9 @@ async function getTemplateReport(userId, input = {}) {
     // only used to refresh each saved template's live status and reason.
     const { data: saved, error: savedErr } = await supabase
       .from("whatsapp_templates")
-      .select("wt_id, template_id, name, status, category, language, reason")
+      .select(
+        "wt_id, template_id, name, status, category, language, reason, header_format, media_id, is_carousel, card_count, carousel_media",
+      )
       .eq("account_id", account.wa_id);
     if (savedErr) return { error: savedErr.message };
 
@@ -1214,12 +1219,18 @@ async function getTemplateReport(userId, input = {}) {
       }
 
       return {
+        wt_id: s.wt_id,
         name: s.name,
         status,
         category: meta?.category || s.category,
         language: meta?.language || s.language,
         rejected_reason: reason,
         quality: meta?.quality_score?.score || null,
+        header_format: s.header_format,
+        media_id: s.media_id,
+        is_carousel: Boolean(s.is_carousel),
+        card_count: s.card_count,
+        carousel_media: Array.isArray(s.carousel_media) ? s.carousel_media : [],
       };
     });
 
@@ -1245,6 +1256,80 @@ async function getTemplateReport(userId, input = {}) {
 
     if (statusFilter) rows = rows.filter((r) => r.status === statusFilter);
 
+    // ── Header media (saved in Samvaadik, expires 25 days after upload) ──
+    // Only matters for templates that can still be sent (approved/pending).
+    const mediaIds = new Set();
+    for (const r of rows) {
+      if (r.is_carousel) {
+        r.carousel_media.forEach((c) => c?.media_id && mediaIds.add(c.media_id));
+      } else if (MEDIA_HEADER_TYPES.includes(r.header_format) && r.media_id) {
+        mediaIds.add(r.media_id);
+      }
+    }
+    const uploadsById = new Map();
+    if (mediaIds.size) {
+      const { data: uploads } = await supabase
+        .from("whatsapp_media_uploads")
+        .select("media_id, uploaded_at")
+        .eq("account_id", account.wa_id)
+        .in("media_id", [...mediaIds]);
+      for (const u of uploads || []) {
+        const prev = uploadsById.get(u.media_id);
+        if (!prev || new Date(u.uploaded_at) > new Date(prev.uploaded_at)) {
+          uploadsById.set(u.media_id, u);
+        }
+      }
+    }
+    const mediaState = (mediaId) => {
+      const u = mediaId ? uploadsById.get(mediaId) : null;
+      if (!u) return { state: "missing" };
+      const daysOld = Math.floor(
+        (Date.now() - new Date(u.uploaded_at).getTime()) / 86400000,
+      );
+      const daysLeft = MEDIA_EXPIRY_DAYS - daysOld;
+      return daysLeft <= 0
+        ? { state: "expired", days_ago: daysOld - MEDIA_EXPIRY_DAYS }
+        : { state: "ready", days_left: daysLeft };
+    };
+
+    for (const r of rows) {
+      if (!["APPROVED", "PENDING"].includes(r.status)) continue;
+      if (r.is_carousel) {
+        const total = Number(r.card_count) || r.carousel_media.length;
+        const byIndex = new Map(
+          r.carousel_media.map((c) => [Number(c?.card_index), c]),
+        );
+        const bad = [];
+        for (let i = 0; i < total; i++) {
+          const st = mediaState(byIndex.get(i)?.media_id);
+          if (st.state !== "ready") bad.push({ card: i + 1, ...st });
+        }
+        if (bad.length) {
+          r.media = {
+            state: "carousel_cards_need_media",
+            cards: bad,
+            note: `Card media missing or expired for card(s) ${bad.map((b) => b.card).join(", ")}. Card media is re-uploaded from the Templates page.`,
+          };
+        }
+      } else if (MEDIA_HEADER_TYPES.includes(r.header_format)) {
+        const st = mediaState(r.media_id);
+        r.media = { type: r.header_format, ...st };
+        if (st.state !== "ready") {
+          r.media.note =
+            st.state === "expired"
+              ? `The ${r.header_format.toLowerCase()} expired ${st.days_ago || 0} day(s) ago (media expires ${MEDIA_EXPIRY_DAYS} days after upload) — fresh media must be uploaded before this template can be sent.`
+              : `No ${r.header_format.toLowerCase()} uploaded yet — media must be uploaded before this template can be sent.`;
+          // Ready-made marker for the existing in-chat re-upload flow
+          // (web: upload button; WhatsApp: user sends the file)
+          r.media.upload_marker = `UPLOAD_MEDIA_FOR_TEMPLATE:${r.wt_id}|${r.header_format}|${encodeURIComponent(r.name || "")}`;
+        } else if (st.days_left <= 3) {
+          r.media.note = `Media expires in ${st.days_left} day(s).`;
+        }
+      }
+    }
+    const needsMedia = (r) =>
+      r.media && (r.media.state === "missing" || r.media.state === "expired" || r.media.state === "carousel_cards_need_media");
+
     const describe = (r) => {
       const out = {
         name: r.name,
@@ -1253,6 +1338,8 @@ async function getTemplateReport(userId, input = {}) {
         category: r.category,
         language: r.language,
         quality: r.quality ? QUALITY_NOTES[r.quality] || r.quality : null,
+        header: r.is_carousel ? "CAROUSEL" : r.header_format || "TEXT",
+        ...(r.media ? { media: r.media } : {}),
       };
       if (r.status === "REJECTED") {
         const code = r.rejected_reason && r.rejected_reason !== "NONE"
@@ -1280,8 +1367,11 @@ async function getTemplateReport(userId, input = {}) {
         String(a.name).localeCompare(String(b.name)),
     );
 
-    const needsAttention = rows.filter((r) => r.status !== "APPROVED");
+    const needsAttention = rows.filter(
+      (r) => r.status !== "APPROVED" || needsMedia(r) || r.media?.note,
+    );
     const approved = rows.filter((r) => r.status === "APPROVED");
+    const mediaNeeded = rows.filter(needsMedia);
     // Full detail for one template / filtered lists; for a whole-account
     // report keep approved ones to names only so the reply stays short.
     const detailedAll = Boolean(search || statusFilter) || rows.length <= 15;
@@ -1294,6 +1384,7 @@ async function getTemplateReport(userId, input = {}) {
           : "Meta could not be reached, so this is the last saved status; rejection reasons may be missing.",
       total: Object.values(counts).reduce((a, b) => a + b, 0),
       counts,
+      media_reupload_needed: mediaNeeded.length,
       templates: detailedAll
         ? rows.slice(0, 50).map(describe)
         : needsAttention.slice(0, 40).map(describe),
