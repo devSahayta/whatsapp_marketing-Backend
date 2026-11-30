@@ -1,6 +1,7 @@
 // agents/agentTools.js
 // Place at: backend/agents/agentTools.js
 
+import axios from "axios";
 import { v4 as uuidv4 } from "uuid";
 import { supabase } from "../config/supabase.js";
 import * as wsService from "../services/whatsappTemplateService.js";
@@ -52,6 +53,39 @@ export const CAMPAIGN_TOOLS = [
           type: "string",
           description:
             "Optional search string to filter templates by name (case-insensitive).",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "get_template_report",
+    description:
+      "Template report: the user's Samvaadik WhatsApp templates and their status (a specific template asked for by name is checked live with Meta) — APPROVED, PENDING (in review), REJECTED, PAUSED, DISABLED, etc. — with, for rejected/paused/disabled templates, the reason in plain words and how to fix it, plus Meta's quality rating. Use it whenever the user asks for a template report, the status of a template, or why a template was rejected/paused/disabled. Unlike list_templates, it includes rejected, paused and disabled templates. Always call it fresh; never answer template status from memory.",
+    input_schema: {
+      type: "object",
+      properties: {
+        template_name: {
+          type: "string",
+          description:
+            "Optional. Name (or part of a name) of one template to check. Omit for a report of all templates.",
+        },
+        status: {
+          type: "string",
+          enum: ["APPROVED", "PENDING", "REJECTED", "PAUSED", "DISABLED"],
+          description:
+            "Optional. Only return templates with this status (e.g. REJECTED when the user asks which templates were rejected).",
+        },
+        issue: {
+          type: "string",
+          enum: ["needs_attention", "media"],
+          description:
+            "Optional. 'media' = only templates whose media must be uploaded/re-uploaded or expires soon. 'needs_attention' = only templates with any problem.",
+        },
+        page: {
+          type: "integer",
+          description:
+            "Optional page number (10 templates per page). Use page+1 with the SAME other inputs when the user asks to see more.",
         },
       },
       required: [],
@@ -610,6 +644,8 @@ export async function executeTool(toolName, toolInput, userId, ctx = {}) {
       return await listGroups(userId, toolInput.search);
     case "list_templates":
       return await listTemplates(userId, toolInput.search);
+    case "get_template_report":
+      return await getTemplateReport(userId, toolInput);
     case "create_campaign":
       return await createCampaign(userId, toolInput);
     case "list_campaigns":
@@ -1025,6 +1061,467 @@ async function listTemplates(userId, search) {
     );
 
     return { templates: templateResults };
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+// ─────────────────────────────────────────────
+// get_template_report
+// Saved (whatsapp_templates) templates with live status + rejection reason
+// refreshed from Meta; falls back to the saved status/reason (stored by the
+// template status webhook) when Meta can't be reached.
+// ─────────────────────────────────────────────
+
+const TEMPLATE_GRAPH = `https://graph.facebook.com/${
+  process.env.GRAPH_API_VERSION || "v23.0"
+}`;
+
+// Meta's rejected_reason codes, explained for the user
+const REJECTION_REASONS = {
+  INVALID_FORMAT: {
+    reason:
+      "The template's format is invalid — for example variables out of order ({{1}}, {{3}}), a variable at the very start or end of the message, too many variables for the amount of text, wrong {{ }} syntax, or invalid characters.",
+    fix: "Number the variables in order, add normal words before the first and after the last variable, and keep the text simple. Then submit it again as a new template with a different name.",
+  },
+  PROMOTIONAL: {
+    reason:
+      "Meta considers the content promotional, but it was submitted in a non-marketing category (Utility or Authentication).",
+    fix: "Submit it again in the MARKETING category, or remove the offer/sales wording if it must stay Utility.",
+  },
+  INCORRECT_CATEGORY: {
+    reason: "The category chosen doesn't match the content of the template.",
+    fix: "Submit it again with the right category: MARKETING for offers or promotions, UTILITY for order/account updates, AUTHENTICATION for login codes.",
+  },
+  TAG_CONTENT_MISMATCH: {
+    reason:
+      "The content doesn't match the selected category or language (for example Hindi text submitted as English).",
+    fix: "Check that the language and category match the text, then submit it again.",
+  },
+  ABUSIVE_CONTENT: {
+    reason:
+      "Meta found content that breaks its WhatsApp policies (abusive, threatening or restricted content).",
+    fix: "Remove the offending wording and follow WhatsApp's Commerce and Business policies, then submit a new template.",
+  },
+  SCAM: {
+    reason:
+      "Meta flagged it as possibly misleading or a scam (for example suspicious links or requests for sensitive information).",
+    fix: "Use clear, honest wording, your own website domain for links, and never ask for passwords, OTPs or payment details in the template. Then submit a new template.",
+  },
+  CATEGORY_NOT_AVAILABLE: {
+    reason: "The chosen category is not available for this WhatsApp account.",
+    fix: "Submit it again in a different category (usually MARKETING or UTILITY).",
+  },
+};
+
+const STATUS_NOTES = {
+  APPROVED: "Approved — ready to use.",
+  PENDING: "In review by Meta — usually takes a few minutes, at most 24 hours.",
+  REJECTED: "Rejected by Meta — it cannot be sent.",
+  IN_APPEAL: "An appeal is being reviewed by Meta.",
+  PAUSED:
+    "Paused by Meta because recipients blocked or reported it (low quality). It cannot be sent while paused; Meta unpauses it automatically after a few hours, but repeated pauses lead to it being disabled.",
+  DISABLED:
+    "Disabled by Meta after repeated low-quality feedback. It can't be used any more — create a new, improved template instead.",
+  PENDING_DELETION: "Being deleted.",
+  DELETED: "Deleted.",
+  ARCHIVED: "Archived.",
+  LIMIT_EXCEEDED: "The account's template limit was reached.",
+};
+
+const MEDIA_HEADER_TYPES = ["IMAGE", "VIDEO", "DOCUMENT"];
+const MEDIA_EXPIRY_DAYS = 25; // same rule as checkMediaValidity / Templates page
+
+const QUALITY_NOTES = {
+  GREEN: "High",
+  YELLOW: "Medium",
+  RED: "Low",
+  UNKNOWN: "Not rated yet",
+};
+
+// Live status of ONE template from Meta (by its Meta template id, ~0.5s).
+// Only used when the user asks about a specific template; the whole-account
+// report reads the saved status, which the template status webhook keeps
+// up to date.
+async function fetchTemplateFromMeta(account, templateId) {
+  const resp = await axios.get(`${TEMPLATE_GRAPH}/${templateId}`, {
+    params: {
+      fields: "id,name,status,category,language,rejected_reason,quality_score",
+    },
+    headers: { Authorization: `Bearer ${account.system_user_access_token}` },
+    timeout: 15000,
+  });
+  return resp.data;
+}
+
+// At most this many templates are checked live for one name search
+const MAX_LIVE_CHECKS = 3;
+
+// Supabase/PostgREST returns at most 1,000 rows per request — page through.
+async function fetchAllSavedTemplates(accountId) {
+  const PAGE = 1000;
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from("whatsapp_templates")
+      .select(
+        "wt_id, template_id, name, status, category, language, reason, header_format, media_id, is_carousel, card_count, carousel_media, created_at",
+      )
+      .eq("account_id", accountId)
+      .order("created_at", { ascending: false })
+      .range(from, from + PAGE - 1);
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE) break;
+  }
+  return rows;
+}
+
+// Run async work over items in small batches (avoids hundreds of
+// simultaneous Supabase requests)
+async function inBatches(items, size, fn) {
+  for (let i = 0; i < items.length; i += size) {
+    await Promise.all(items.slice(i, i + size).map(fn));
+  }
+}
+
+async function getTemplateReport(userId, input = {}) {
+  try {
+    const { data: account } = await supabase
+      .from("whatsapp_accounts")
+      .select("wa_id, waba_id, system_user_access_token")
+      .eq("user_id", userId)
+      .eq("status", "active")
+      .maybeSingle();
+
+    if (!account?.wa_id) return { error: "No active WhatsApp account found." };
+
+    const search = String(input.template_name || "")
+      .trim()
+      .toLowerCase();
+    const searchKey = search.replace(/[\s-]+/g, "_");
+    const statusFilter = input.status
+      ? String(input.status).toUpperCase()
+      : null;
+
+    // The report covers the templates saved in Samvaadik — the same ones the
+    // Templates page shows. Their status/reason are kept up to date by the
+    // template status webhook (handleTemplateStatusUpdate), so a whole-account
+    // report reads only the database. When the user asks about a specific
+    // template, that template is checked live with Meta (and the saved row
+    // corrected if a webhook was missed).
+    let saved;
+    try {
+      saved = await fetchAllSavedTemplates(account.wa_id);
+    } catch (savedErr) {
+      return { error: savedErr.message };
+    }
+
+    let rows = (saved || []).map((s) => ({
+      wt_id: s.wt_id,
+      template_id: s.template_id,
+      name: s.name,
+      saved_status: s.status,
+      saved_reason: s.reason,
+      status: String(s.status || "").toUpperCase() || "PENDING",
+      category: s.category,
+      language: s.language,
+      rejected_reason: s.reason || null,
+      quality: null,
+      header_format: s.header_format,
+      media_id: s.media_id,
+      is_carousel: Boolean(s.is_carousel),
+      card_count: s.card_count,
+      carousel_media: Array.isArray(s.carousel_media) ? s.carousel_media : [],
+    }));
+
+    if (search) {
+      rows = rows.filter((r) => {
+        const n = String(r.name || "").toLowerCase();
+        return n.includes(search) || n.includes(searchKey);
+      });
+    }
+
+    // ── Live check with Meta — only for a specific template ──
+    // "database": whole/filtered report from saved status
+    // "meta": the asked-about template(s) were checked live
+    // "saved_fallback": Meta could not be reached for them
+    let source = "database";
+    if (search && rows.length) {
+      const exact = rows.filter((r) =>
+        [search, searchKey].includes(String(r.name || "").toLowerCase()),
+      );
+      const toCheck = (exact.length ? exact : rows)
+        .filter((r) => r.template_id)
+        .slice(0, MAX_LIVE_CHECKS);
+      // Only check when the search points at a template or two — not when a
+      // short word matches dozens of names
+      if (toCheck.length && (exact.length || rows.length <= MAX_LIVE_CHECKS)) {
+        if (!account.system_user_access_token) {
+          source = "saved_fallback";
+        } else {
+          source = "meta";
+          await Promise.all(
+            toCheck.map(async (r) => {
+              try {
+                const meta = await fetchTemplateFromMeta(account, r.template_id);
+                const metaReason =
+                  meta?.rejected_reason && meta.rejected_reason !== "NONE"
+                    ? meta.rejected_reason
+                    : null;
+                if (meta?.status) r.status = meta.status;
+                if (meta?.category) r.category = meta.category;
+                if (meta?.language) r.language = meta.language;
+                if (metaReason) r.rejected_reason = metaReason;
+                r.quality = meta?.quality_score?.score || null;
+                r.live = true;
+
+                // Correct the saved row if a status webhook was missed
+                const patch = {};
+                if (meta?.status && r.saved_status !== meta.status) {
+                  patch.status = meta.status;
+                }
+                if (metaReason && r.saved_reason !== metaReason) {
+                  patch.reason = metaReason;
+                }
+                if (Object.keys(patch).length) {
+                  await supabase
+                    .from("whatsapp_templates")
+                    .update(patch)
+                    .eq("wt_id", r.wt_id);
+                }
+              } catch (metaErr) {
+                console.warn(
+                  "[get_template_report] Meta check failed, using saved status:",
+                  metaErr.response?.data?.error?.message || metaErr.message,
+                );
+                source = "saved_fallback";
+              }
+            }),
+          );
+        }
+      }
+    }
+
+    // ── Header media (saved in Samvaadik, expires 25 days after upload) ──
+    // Only matters for templates that can still be sent (approved/pending).
+    const mediaIds = new Set();
+    for (const r of rows) {
+      if (r.is_carousel) {
+        r.carousel_media.forEach((c) => c?.media_id && mediaIds.add(c.media_id));
+      } else if (MEDIA_HEADER_TYPES.includes(r.header_format) && r.media_id) {
+        mediaIds.add(r.media_id);
+      }
+    }
+    const uploadsById = new Map();
+    // Chunked so the request URL stays short even with hundreds of media ids
+    const idChunks = [];
+    const allIds = [...mediaIds];
+    for (let i = 0; i < allIds.length; i += 150) {
+      idChunks.push(allIds.slice(i, i + 150));
+    }
+    await inBatches(idChunks, 4, async (ids) => {
+      const { data: uploads } = await supabase
+        .from("whatsapp_media_uploads")
+        .select("media_id, uploaded_at")
+        .eq("account_id", account.wa_id)
+        .in("media_id", ids);
+      for (const u of uploads || []) {
+        const prev = uploadsById.get(u.media_id);
+        if (!prev || new Date(u.uploaded_at) > new Date(prev.uploaded_at)) {
+          uploadsById.set(u.media_id, u);
+        }
+      }
+    });
+    const mediaState = (mediaId) => {
+      const u = mediaId ? uploadsById.get(mediaId) : null;
+      if (!u) return { state: "missing" };
+      const daysOld = Math.floor(
+        (Date.now() - new Date(u.uploaded_at).getTime()) / 86400000,
+      );
+      const daysLeft = MEDIA_EXPIRY_DAYS - daysOld;
+      return daysLeft <= 0
+        ? { state: "expired", days_ago: daysOld - MEDIA_EXPIRY_DAYS }
+        : { state: "ready", days_left: daysLeft };
+    };
+
+    for (const r of rows) {
+      if (!["APPROVED", "PENDING"].includes(r.status)) continue;
+      if (r.is_carousel) {
+        const total = Number(r.card_count) || r.carousel_media.length;
+        const byIndex = new Map(
+          r.carousel_media.map((c) => [Number(c?.card_index), c]),
+        );
+        const bad = [];
+        for (let i = 0; i < total; i++) {
+          const st = mediaState(byIndex.get(i)?.media_id);
+          if (st.state !== "ready") bad.push({ card: i + 1, ...st });
+        }
+        if (bad.length) {
+          r.media = {
+            state: "carousel_cards_need_media",
+            cards: bad,
+            note: `Card media missing or expired for card(s) ${bad.map((b) => b.card).join(", ")}. Card media is re-uploaded from the Templates page.`,
+          };
+        }
+      } else if (MEDIA_HEADER_TYPES.includes(r.header_format)) {
+        const st = mediaState(r.media_id);
+        r.media = { type: r.header_format, ...st };
+        if (st.state !== "ready") {
+          r.media.note =
+            st.state === "expired"
+              ? `The ${r.header_format.toLowerCase()} expired ${st.days_ago || 0} day(s) ago (media expires ${MEDIA_EXPIRY_DAYS} days after upload) — fresh media must be uploaded before this template can be sent.`
+              : `No ${r.header_format.toLowerCase()} uploaded yet — media must be uploaded before this template can be sent.`;
+          // Ready-made marker for the existing in-chat re-upload flow
+          // (web: upload button; WhatsApp: user sends the file)
+          r.media.upload_marker = `UPLOAD_MEDIA_FOR_TEMPLATE:${r.wt_id}|${r.header_format}|${encodeURIComponent(r.name || "")}`;
+        } else if (st.days_left <= 3) {
+          r.media.note = `Media expires in ${st.days_left} day(s).`;
+        }
+      }
+    }
+    const needsMedia = (r) =>
+      r.media && (r.media.state === "missing" || r.media.state === "expired" || r.media.state === "carousel_cards_need_media");
+    const needsAttentionRow = (r) =>
+      r.status !== "APPROVED" || needsMedia(r) || Boolean(r.media?.note);
+
+    // Summary over everything (after a name search, before other filters),
+    // so the counts are right no matter how many templates there are
+    const counts = {};
+    const attention = {
+      rejected: 0,
+      disabled: 0,
+      paused: 0,
+      pending: 0,
+      media_not_uploaded: 0,
+      media_expired: 0,
+      carousel_card_media: 0,
+      media_expiring_soon: 0,
+    };
+    for (const r of rows) {
+      const s = r.status || "UNKNOWN";
+      counts[s] = (counts[s] || 0) + 1;
+      if (s === "REJECTED") attention.rejected++;
+      if (s === "DISABLED") attention.disabled++;
+      if (s === "PAUSED") attention.paused++;
+      if (s === "PENDING") attention.pending++;
+      if (r.media?.state === "missing") attention.media_not_uploaded++;
+      if (r.media?.state === "expired") attention.media_expired++;
+      if (r.media?.state === "carousel_cards_need_media") attention.carousel_card_media++;
+      if (r.media?.state === "ready" && r.media.note) attention.media_expiring_soon++;
+    }
+
+    // Filters
+    const issue = input.issue ? String(input.issue).toLowerCase() : null;
+    if (statusFilter) rows = rows.filter((r) => r.status === statusFilter);
+    if (issue === "media") rows = rows.filter((r) => needsMedia(r) || r.media?.note);
+    // A whole-account report lists only what needs attention
+    const wholeReport = !search && !statusFilter && !issue;
+    if (wholeReport || issue === "needs_attention") {
+      rows = rows.filter(needsAttentionRow);
+    }
+
+    const describe = (r) => {
+      const out = {
+        name: r.name,
+        status: r.status,
+        status_note: STATUS_NOTES[r.status] || r.status,
+        category: r.category,
+        language: r.language,
+        quality: r.quality ? QUALITY_NOTES[r.quality] || r.quality : null,
+        header: r.is_carousel ? "CAROUSEL" : r.header_format || "TEXT",
+        ...(r.media ? { media: r.media } : {}),
+      };
+      if (r.status === "REJECTED") {
+        const code = r.rejected_reason && r.rejected_reason !== "NONE"
+          ? String(r.rejected_reason).toUpperCase()
+          : null;
+        const known = code ? REJECTION_REASONS[code] : null;
+        out.rejection_code = code;
+        out.rejection_reason = known
+          ? known.reason
+          : code
+            ? `Meta's reason code: ${code}.`
+            : "Meta did not give a specific reason.";
+        out.how_to_fix = known
+          ? known.fix
+          : "Review the wording, category and variables, then submit a corrected template with a new name. Full details are in WhatsApp Manager (business.facebook.com).";
+      }
+      // Details Meta sent with the pause/disable (saved by the status webhook)
+      if (
+        (r.status === "PAUSED" || r.status === "DISABLED") &&
+        r.saved_reason &&
+        r.saved_reason !== "NONE"
+      ) {
+        out.meta_details = r.saved_reason;
+      }
+      return out;
+    };
+
+    // Problems first, then pending, then approved
+    const order = { REJECTED: 0, DISABLED: 1, PAUSED: 2, IN_APPEAL: 3, PENDING: 4 };
+    const isExact = (r) =>
+      search && [search, searchKey].includes(String(r.name || "").toLowerCase())
+        ? 0
+        : 1;
+    rows.sort(
+      (a, b) =>
+        isExact(a) - isExact(b) ||
+        (order[a.status] ?? 9) - (order[b.status] ?? 9) ||
+        String(a.name).localeCompare(String(b.name)),
+    );
+
+    // Pages of 10 keep each reply short (a WhatsApp message stays readable)
+    const PAGE_SIZE = 10;
+    const totalMatching = rows.length;
+    const totalPages = Math.max(Math.ceil(totalMatching / PAGE_SIZE), 1);
+    const page = Math.min(Math.max(parseInt(input.page, 10) || 1, 1), totalPages);
+    const pageRows = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+
+    let message;
+    if (!totalMatching) {
+      message = search
+        ? `No template found matching "${input.template_name}".`
+        : statusFilter
+          ? `No ${statusFilter} templates.`
+          : issue === "media"
+            ? "No template needs media uploaded."
+            : total
+              ? `All ${total} templates are approved and ready — nothing needs attention.`
+              : "No templates found on this WhatsApp account.";
+    }
+
+    return {
+      source,
+      source_note:
+        source === "meta"
+          ? "Checked live with Meta just now."
+          : source === "saved_fallback"
+            ? "Meta could not be reached, so this is the last saved status."
+            : "From Samvaadik's saved template status (updated automatically whenever Meta changes a status).",
+      total,
+      counts,
+      attention_summary: attention,
+      media_reupload_needed:
+        attention.media_not_uploaded +
+        attention.media_expired +
+        attention.carousel_card_media,
+      listing: wholeReport
+        ? "templates that need attention"
+        : issue === "media"
+          ? "templates that need media"
+          : "matching templates",
+      page,
+      total_pages: totalPages,
+      total_matching: totalMatching,
+      showing: totalMatching
+        ? `${(page - 1) * PAGE_SIZE + 1}-${(page - 1) * PAGE_SIZE + pageRows.length} of ${totalMatching}`
+        : "0",
+      has_more: page < totalPages,
+      templates: pageRows.map(describe),
+      message,
+    };
   } catch (err) {
     return { error: err.message };
   }
