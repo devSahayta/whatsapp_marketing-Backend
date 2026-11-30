@@ -368,11 +368,13 @@ export const CAMPAIGN_TOOLS = [
       properties: {
         search: {
           type: "string",
-          description: "Optional: filter by campaign name (partial match, case-insensitive).",
+          description:
+            "Optional: filter by campaign name (partial match, case-insensitive).",
         },
         status: {
           type: "string",
-          description: "Optional: filter by status, e.g. 'completed', 'scheduled', 'processing', 'cancelled'.",
+          description:
+            "Optional: filter by status, e.g. 'completed', 'scheduled', 'processing', 'cancelled'.",
         },
         limit: {
           type: "number",
@@ -384,13 +386,14 @@ export const CAMPAIGN_TOOLS = [
   {
     name: "get_campaign_stats",
     description:
-      "Full delivery analytics for one campaign: sent, delivered, read, failed (with the top failure reason), and recipient count. Use list_campaigns first to get the campaign_id unless the user just created or referred to a campaign whose id you already have.",
+      "Full delivery analytics for one campaign: which group and template it used, sent/delivered/read/failed counts, delivery_rate_pct and read_rate_pct, the top failure reason, recipient count, and duration_text (how long it took to finish, when available). Use list_campaigns first to get the campaign_id unless the user just created or referred to a campaign whose id you already have.",
     input_schema: {
       type: "object",
       properties: {
         campaign_id: {
           type: "string",
-          description: "The campaign_id UUID copied exactly from list_campaigns. Never construct or guess this value.",
+          description:
+            "The campaign_id UUID copied exactly from list_campaigns. Never construct or guess this value.",
         },
       },
       required: ["campaign_id"],
@@ -519,11 +522,13 @@ export const CAMPAIGN_TOOLS = [
       properties: {
         phone_number: {
           type: "string",
-          description: "Recipient phone number with country code, from the preview's 'To:' line.",
+          description:
+            "Recipient phone number with country code, from the preview's 'To:' line.",
         },
         contact_name: {
           type: "string",
-          description: "Recipient's name if known (used when creating a new chat).",
+          description:
+            "Recipient's name if known (used when creating a new chat).",
         },
         template_name: {
           type: "string",
@@ -532,7 +537,8 @@ export const CAMPAIGN_TOOLS = [
         },
         wt_id: {
           type: "string",
-          description: "wt_id from list_templates in this same turn (optional if template_name is given).",
+          description:
+            "wt_id from list_templates in this same turn (optional if template_name is given).",
         },
         body_variables: {
           type: "object",
@@ -541,7 +547,8 @@ export const CAMPAIGN_TOOLS = [
         },
         header_variable: {
           type: "string",
-          description: "Value for the header placeholder, only if get_template_details says header_variable_needed.",
+          description:
+            "Value for the header placeholder, only if get_template_details says header_variable_needed.",
         },
         button_variables: {
           type: "array",
@@ -795,7 +802,9 @@ async function listCampaigns(userId, { search, status, limit } = {}) {
   try {
     let query = supabase
       .from("campaigns")
-      .select("campaign_id, campaign_name, status, total_recipients, messages_sent, messages_failed, scheduled_at, completed_at")
+      .select(
+        "campaign_id, campaign_name, status, total_recipients, messages_sent, messages_failed, scheduled_at, completed_at",
+      )
       .eq("user_id", userId)
       .order("scheduled_at", { ascending: false })
       .limit(Math.min(Math.max(limit || 10, 1), 25));
@@ -827,18 +836,49 @@ async function listCampaigns(userId, { search, status, limit } = {}) {
   }
 }
 
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  const mins = Math.round(ms / 60000);
+  if (mins < 1) return "under a minute";
+  if (mins < 60) return `${mins} minute${mins === 1 ? "" : "s"}`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem === 0 ? `${hrs} hour${hrs === 1 ? "" : "s"}` : `${hrs}h ${rem}m`;
+}
+
 async function getCampaignStats(userId, campaign_id) {
   try {
     if (!campaign_id) return { error: "campaign_id is required." };
 
     const { data: campaign, error: campaignErr } = await supabase
       .from("campaigns")
-      .select("campaign_id, campaign_name, status, total_recipients, scheduled_at, completed_at")
+      .select(
+        "campaign_id, campaign_name, status, total_recipients, scheduled_at, completed_at, group_id, wt_id",
+      )
       .eq("campaign_id", campaign_id)
       .eq("user_id", userId)
       .maybeSingle();
     if (campaignErr) return { error: campaignErr.message };
     if (!campaign) return { error: "Campaign not found." };
+
+    const [groupRes, templateRes] = await Promise.all([
+      campaign.group_id
+        ? supabase
+            .from("groups")
+            .select("group_name")
+            .eq("group_id", campaign.group_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      campaign.wt_id
+        ? supabase
+            .from("whatsapp_templates")
+            .select("name")
+            .eq("wt_id", campaign.wt_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+    ]);
+    const group_name = groupRes?.data?.group_name || null;
+    const template_name = templateRes?.data?.name || null;
 
     // Paginated fetch — a large campaign can have thousands of message rows.
     let messages = [];
@@ -859,7 +899,9 @@ async function getCampaignStats(userId, campaign_id) {
     const sent = messages.filter((m) => m.sent_at).length;
     const delivered = messages.filter((m) => m.delivered_at).length;
     const read = messages.filter((m) => m.read_at).length;
-    const failedRows = messages.filter((m) => ["failed", "assumed_failed"].includes(m.status));
+    const failedRows = messages.filter((m) =>
+      ["failed", "assumed_failed"].includes(m.status),
+    );
 
     let top_failure_reason = null;
     if (failedRows.length > 0) {
@@ -868,8 +910,17 @@ async function getCampaignStats(userId, campaign_id) {
         const reason = row.error_message || "unknown reason";
         counts[reason] = (counts[reason] || 0) + 1;
       }
-      top_failure_reason = Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
+      top_failure_reason = Object.entries(counts).sort(
+        (a, b) => b[1] - a[1],
+      )[0][0];
     }
+
+    const duration_text =
+      campaign.scheduled_at && campaign.completed_at
+        ? formatDuration(
+            new Date(campaign.completed_at) - new Date(campaign.scheduled_at),
+          )
+        : null;
 
     return {
       success: true,
@@ -879,11 +930,17 @@ async function getCampaignStats(userId, campaign_id) {
       total_recipients: campaign.total_recipients,
       scheduled_at: campaign.scheduled_at,
       completed_at: campaign.completed_at,
+      duration_text,
+      group_name,
+      template_name,
       sent,
       delivered,
       read,
       failed: failedRows.length,
       top_failure_reason,
+      delivery_rate_pct: sent > 0 ? Math.round((delivered / sent) * 100) : null,
+      read_rate_pct:
+        delivered > 0 ? Math.round((read / delivered) * 100) : null,
     };
   } catch (err) {
     return { error: err.message };
@@ -2246,7 +2303,8 @@ async function loadOwnTemplate(userId, { wt_id, template_name } = {}) {
   }
 
   return {
-    error: "Template not found. Call list_templates and use the exact template name.",
+    error:
+      "Template not found. Call list_templates and use the exact template name.",
   };
 }
 
@@ -2285,7 +2343,12 @@ async function sendTemplateMessageTool(userId, input) {
       };
     }
     const { template, error } = await loadOwnTemplate(userId, input);
-    if (error) return { success: false, sent: false, error: `MESSAGE NOT SENT: ${error}` };
+    if (error)
+      return {
+        success: false,
+        sent: false,
+        error: `MESSAGE NOT SENT: ${error}`,
+      };
 
     const { status, data } = await sendTemplateToContact(userId, {
       phone_number,
@@ -2314,6 +2377,10 @@ async function sendTemplateMessageTool(userId, input) {
       phone: phone_number,
     };
   } catch (err) {
-    return { success: false, sent: false, error: `MESSAGE NOT SENT: ${err.message}` };
+    return {
+      success: false,
+      sent: false,
+      error: `MESSAGE NOT SENT: ${err.message}`,
+    };
   }
 }
