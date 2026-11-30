@@ -1,9 +1,10 @@
 // utils/dashboardLinks.js
 //
 // Maps a SUCCESSFUL assistant tool result to the dashboard page where the
-// user can see what was just created. Used on the WhatsApp channel, where the
-// reply is plain text: the server appends the link itself (deterministically)
-// instead of trusting the model to remember to include one.
+// user can see what was just created, or see more than the chat summary
+// gives (e.g. full campaign analytics). Used on the WhatsApp channel, where
+// the reply is plain text: the server appends the link itself
+// (deterministically) instead of trusting the model to remember to include one.
 //
 // Paths match the frontend routes in src/App.jsx.
 
@@ -26,6 +27,10 @@ const LINKS = {
     path: r?.flow_id ? `/chatbot/builder/${r.flow_id}` : "/chatbot",
   }),
   create_agent: (r) => ({ label: "See the agent", path: "/agents" }),
+  get_campaign_stats: (r) => ({
+    label: "Open full report",
+    path: r?.campaign_id ? `/campaigns/${r.campaign_id}` : "/campaigns",
+  }),
 };
 
 /** { label, path } for a successful create_* tool result, otherwise null. */

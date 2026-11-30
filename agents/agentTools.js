@@ -383,6 +383,46 @@ export const CAMPAIGN_TOOLS = [
     },
   },
   {
+    name: "list_campaigns",
+    description:
+      "List the user's campaigns with status and headline numbers (recipients, sent, delivered, read, failed). Use this to find a campaign_id when the user names a campaign, or to show a short list when they ask generally ('how are my campaigns doing') without naming one — then ask which one, or summarize the most recent few. Call this before get_campaign_stats whenever you don't already have the exact campaign_id.",
+    input_schema: {
+      type: "object",
+      properties: {
+        search: {
+          type: "string",
+          description:
+            "Optional: filter by campaign name (partial match, case-insensitive).",
+        },
+        status: {
+          type: "string",
+          description:
+            "Optional: filter by status, e.g. 'completed', 'scheduled', 'processing', 'cancelled'.",
+        },
+        limit: {
+          type: "number",
+          description: "Max campaigns to return. Defaults to 10.",
+        },
+      },
+    },
+  },
+  {
+    name: "get_campaign_stats",
+    description:
+      "Full delivery analytics for one campaign: which group and template it used, sent/delivered/read/failed counts, delivery_rate_pct and read_rate_pct, the top failure reason, recipient count, and duration_text (how long it took to finish, when available). Use list_campaigns first to get the campaign_id unless the user just created or referred to a campaign whose id you already have.",
+    input_schema: {
+      type: "object",
+      properties: {
+        campaign_id: {
+          type: "string",
+          description:
+            "The campaign_id UUID copied exactly from list_campaigns. Never construct or guess this value.",
+        },
+      },
+      required: ["campaign_id"],
+    },
+  },
+  {
     name: "list_google_sheets",
     description:
       "List the Google Sheets Samvaadik can access: sheets the user has selected from Google Drive via the picker, and sheets Samvaadik created. Samvaadik cannot see the rest of the user's Drive. Returns each sheet's id and name. If Google is not connected, returns an error asking the user to connect first.",
@@ -597,6 +637,10 @@ export async function executeTool(toolName, toolInput, userId, ctx = {}) {
       return await getTemplateReport(userId, toolInput);
     case "create_campaign":
       return await createCampaign(userId, toolInput);
+    case "list_campaigns":
+      return await listCampaigns(userId, toolInput);
+    case "get_campaign_stats":
+      return await getCampaignStats(userId, toolInput.campaign_id);
     case "create_template":
       return await createTemplateTool(userId, toolInput);
     case "list_flows":
@@ -769,6 +813,159 @@ async function listGroups(userId, search) {
         description: g.description || "",
         contact_count: Number(g.group_contacts?.[0]?.count ?? 0),
       })),
+    };
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+// ─────────────────────────────────────────────
+// list_campaigns / get_campaign_stats — on-demand campaign analytics,
+// asked for in chat rather than pushed proactively.
+// ─────────────────────────────────────────────
+async function listCampaigns(userId, { search, status, limit } = {}) {
+  try {
+    let query = supabase
+      .from("campaigns")
+      .select(
+        "campaign_id, campaign_name, status, total_recipients, messages_sent, messages_failed, scheduled_at, completed_at",
+      )
+      .eq("user_id", userId)
+      .order("scheduled_at", { ascending: false })
+      .limit(Math.min(Math.max(limit || 10, 1), 25));
+
+    if (status) query = query.eq("status", status);
+    if (search) query = query.ilike("campaign_name", `%${search}%`);
+
+    const { data, error } = await query;
+    if (error) return { error: error.message };
+
+    if (!data || data.length === 0) {
+      return { campaigns: [], message: "No campaigns found." };
+    }
+
+    return {
+      campaigns: data.map((c) => ({
+        campaign_id: c.campaign_id,
+        campaign_name: c.campaign_name,
+        status: c.status,
+        total_recipients: c.total_recipients,
+        sent: c.messages_sent,
+        failed: c.messages_failed,
+        scheduled_at: c.scheduled_at,
+        completed_at: c.completed_at,
+      })),
+    };
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  const mins = Math.round(ms / 60000);
+  if (mins < 1) return "under a minute";
+  if (mins < 60) return `${mins} minute${mins === 1 ? "" : "s"}`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem === 0 ? `${hrs} hour${hrs === 1 ? "" : "s"}` : `${hrs}h ${rem}m`;
+}
+
+async function getCampaignStats(userId, campaign_id) {
+  try {
+    if (!campaign_id) return { error: "campaign_id is required." };
+
+    const { data: campaign, error: campaignErr } = await supabase
+      .from("campaigns")
+      .select(
+        "campaign_id, campaign_name, status, total_recipients, scheduled_at, completed_at, group_id, wt_id",
+      )
+      .eq("campaign_id", campaign_id)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (campaignErr) return { error: campaignErr.message };
+    if (!campaign) return { error: "Campaign not found." };
+
+    const [groupRes, templateRes] = await Promise.all([
+      campaign.group_id
+        ? supabase
+            .from("groups")
+            .select("group_name")
+            .eq("group_id", campaign.group_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      campaign.wt_id
+        ? supabase
+            .from("whatsapp_templates")
+            .select("name")
+            .eq("wt_id", campaign.wt_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+    ]);
+    const group_name = groupRes?.data?.group_name || null;
+    const template_name = templateRes?.data?.name || null;
+
+    // Paginated fetch — a large campaign can have thousands of message rows.
+    let messages = [];
+    let from = 0;
+    const pageSize = 1000;
+    while (true) {
+      const { data, error } = await supabase
+        .from("campaign_messages")
+        .select("status, sent_at, delivered_at, read_at, error_message")
+        .eq("campaign_id", campaign_id)
+        .range(from, from + pageSize - 1);
+      if (error) return { error: error.message };
+      messages = messages.concat(data || []);
+      if (!data || data.length < pageSize) break;
+      from += pageSize;
+    }
+
+    const sent = messages.filter((m) => m.sent_at).length;
+    const delivered = messages.filter((m) => m.delivered_at).length;
+    const read = messages.filter((m) => m.read_at).length;
+    const failedRows = messages.filter((m) =>
+      ["failed", "assumed_failed"].includes(m.status),
+    );
+
+    let top_failure_reason = null;
+    if (failedRows.length > 0) {
+      const counts = {};
+      for (const row of failedRows) {
+        const reason = row.error_message || "unknown reason";
+        counts[reason] = (counts[reason] || 0) + 1;
+      }
+      top_failure_reason = Object.entries(counts).sort(
+        (a, b) => b[1] - a[1],
+      )[0][0];
+    }
+
+    const duration_text =
+      campaign.scheduled_at && campaign.completed_at
+        ? formatDuration(
+            new Date(campaign.completed_at) - new Date(campaign.scheduled_at),
+          )
+        : null;
+
+    return {
+      success: true,
+      campaign_id: campaign.campaign_id,
+      campaign_name: campaign.campaign_name,
+      status: campaign.status,
+      total_recipients: campaign.total_recipients,
+      scheduled_at: campaign.scheduled_at,
+      completed_at: campaign.completed_at,
+      duration_text,
+      group_name,
+      template_name,
+      sent,
+      delivered,
+      read,
+      failed: failedRows.length,
+      top_failure_reason,
+      delivery_rate_pct: sent > 0 ? Math.round((delivered / sent) * 100) : null,
+      read_rate_pct:
+        delivered > 0 ? Math.round((read / delivered) * 100) : null,
     };
   } catch (err) {
     return { error: err.message };

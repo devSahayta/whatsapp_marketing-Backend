@@ -424,14 +424,23 @@ async function runModelTurn(link, from, withUser) {
         }
       : null;
 
+  const modelMessages = toModelMessages(withUser);
+
   let result;
   try {
     result = await runSamvaadikAssistant({
       user_id: link.user_id,
-      messages: toModelMessages(withUser),
+      messages: modelMessages,
       media_attachment: mediaAttachment || undefined,
       channel: "whatsapp",
-      channelContext: { link_id: link.link_id, staged_upload: stagedUpload },
+      channelContext: {
+        link_id: link.link_id,
+        staged_upload: stagedUpload,
+        // True only for the very first message of a brand-new conversation
+        // (nothing saved yet), so the assistant can introduce itself once
+        // instead of diving straight into business.
+        is_first_message: modelMessages.length <= 1,
+      },
     });
   } catch (err) {
     console.error("[SamvaadikWA] runSamvaadikAssistant error:", err);
