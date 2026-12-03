@@ -1,0 +1,178 @@
+// controllers/opsAssistantController.js
+//
+// What happens on WhatsApp when a TEAM MEMBER (not the account owner) messages
+// the Samvaadik assistant number. Phase 1: joining, agreeing (consent) and
+// leaving. Tasks, updates and reminders come in later phases.
+//
+// IMPORTANT: team members are NEVER passed to the marketing assistant. That
+// assistant can send campaigns and spend credits using the owner's account, so
+// a team member's message must never reach it. Everything here is fixed,
+// scripted replies with no AI call and no credit charge.
+
+import {
+  sendAssistantWhatsAppText,
+  markReadWithTyping,
+} from "../services/samvaadikWaService.js";
+import { isOpsEnabled } from "../services/opsSettingsService.js";
+import {
+  getStaffById,
+  getBusinessName,
+  recordConsent,
+  removeStaffMember,
+} from "../services/opsService.js";
+
+const YES_RE =
+  /^\s*(yes|y|yeah|yep|ok|okay|i agree|agree|agreed|sure|haan|han|ha)\s*[.!]?\s*$/i;
+const NO_RE = /^\s*(no|n|nope|no thanks|dont|don't|do not)\s*[.!]?\s*$/i;
+const STOP_RE =
+  /^\s*(stop|leave|opt ?out|unsubscribe|remove me|leave team)\s*[.!]?\s*$/i;
+
+function textOf(message) {
+  if (message.type === "text") return message.text?.body?.trim() || "";
+  if (message.type === "button") {
+    return message.button?.text || message.button?.payload || "";
+  }
+  if (message.type === "interactive") {
+    return (
+      message.interactive?.button_reply?.title ||
+      message.interactive?.list_reply?.title ||
+      ""
+    );
+  }
+  return null; // audio, image, document, ... (not supported yet)
+}
+
+export function consentMessage(name, businessName) {
+  return (
+    `Hi ${name}! ${businessName} has added you to their team on Samvaadik, a work assistant on WhatsApp.\n\n` +
+    `It will be used to send you tasks and to collect your daily work updates. ` +
+    `Your owner and managers at ${businessName} can see the updates you send here.\n\n` +
+    `Reply *YES* to agree, or *NO* if you don't want this. ` +
+    `You can send *STOP* at any time to leave.`
+  );
+}
+
+/**
+ * Called right after a team member's invite code was accepted. Sends the
+ * consent request (first time) or a welcome-back (already agreed earlier).
+ */
+export async function onTeamMemberLinked(result, from) {
+  const staff = await getStaffById(result.staff_id);
+  if (!staff || staff.status === "removed") {
+    await sendAssistantWhatsAppText(
+      from,
+      "Sorry, this invite is no longer valid. Please ask your manager to send a new one.",
+    );
+    return;
+  }
+  const business = await getBusinessName(result.user_id);
+  if (staff.status === "invited") {
+    await sendAssistantWhatsAppText(from, consentMessage(staff.name, business));
+  } else {
+    await sendAssistantWhatsAppText(
+      from,
+      `Welcome back ${staff.name}! You're connected to ${business} on Samvaadik again.`,
+    );
+  }
+}
+
+/** Plain-language messages for a team invite that could not be accepted. */
+export function teamInviteProblem(error) {
+  const reason =
+    {
+      NOT_FOUND: "That invite code doesn't match any invite.",
+      ALREADY_USED: "That invite has already been used.",
+      EXPIRED: "That invite has expired.",
+      EMPTY_CODE: "That invite code looks empty.",
+      OPS_OFF:
+        "The team feature isn't switched on for this business right now.",
+      STAFF_NOT_FOUND: "This invite is no longer valid.",
+      WRONG_NUMBER:
+        "This invite was made for a different phone number. Please open it from the number your manager added.",
+      ALREADY_LINKED:
+        "This WhatsApp number is already connected to a Samvaadik account.",
+    }[error] || "That invite isn't valid.";
+  return `${reason} Please ask your manager to send you a new invite.`;
+}
+
+/**
+ * Any message from someone whose WhatsApp link is a team link. Never throws
+ * to the caller for normal problems; the caller also has a last-resort guard.
+ */
+export async function handleTeamMemberMessage(link, from, message) {
+  await markReadWithTyping(message.id);
+
+  const staff = await getStaffById(link.staff_id);
+  if (!staff || staff.status === "removed") {
+    // They were removed (or the staff record is gone): close the link.
+    if (staff?.staff_id) await removeStaffMember(staff.staff_id);
+    await sendAssistantWhatsAppText(
+      from,
+      "You're no longer part of a team on Samvaadik. If this is a mistake, ask your manager to invite you again.",
+    );
+    return;
+  }
+
+  if (!(await isOpsEnabled(link.user_id))) {
+    await sendAssistantWhatsAppText(
+      from,
+      "The team feature is switched off right now. Please check with your manager.",
+    );
+    return;
+  }
+
+  const business = await getBusinessName(link.user_id);
+  const text = textOf(message);
+
+  if (text === null) {
+    await sendAssistantWhatsAppText(
+      from,
+      "I can only read text messages here for now. Voice notes will be supported soon.",
+    );
+    return;
+  }
+
+  // STOP works at any time, whether or not they have agreed yet.
+  if (STOP_RE.test(text)) {
+    await removeStaffMember(staff.staff_id);
+    await sendAssistantWhatsAppText(
+      from,
+      `You've been removed from ${business}'s team on Samvaadik. You won't get any more messages. ` +
+        `If you want to rejoin, ask your manager for a new invite.`,
+    );
+    return;
+  }
+
+  if (staff.status === "invited") {
+    if (YES_RE.test(text)) {
+      await recordConsent(staff.staff_id);
+      await sendAssistantWhatsAppText(
+        from,
+        `Thank you ${staff.name}! You're now part of ${business}'s team on Samvaadik.\n\n` +
+          `Soon you'll get your tasks here and can send your daily work updates. ` +
+          `Send *STOP* any time to leave.`,
+      );
+      return;
+    }
+    if (NO_RE.test(text)) {
+      await removeStaffMember(staff.staff_id);
+      await sendAssistantWhatsAppText(
+        from,
+        `No problem. You haven't been added and you won't get any more messages. ` +
+          `If this was a mistake, ask your manager to invite you again.`,
+      );
+      return;
+    }
+    // Anything else: ask again, clearly.
+    await sendAssistantWhatsAppText(from, consentMessage(staff.name, business));
+    return;
+  }
+
+  // Active member. Phase 1 has no tasks or updates yet, so give a holding reply.
+  await sendAssistantWhatsAppText(
+    from,
+    `Hi ${staff.name}, you're connected to ${business}. ` +
+      `Tasks and daily updates are being set up and will be available here soon.\n\n` +
+      `Send *STOP* any time to leave the team.`,
+  );
+}

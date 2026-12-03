@@ -19,6 +19,7 @@ import {
   uploadBinaryToSession,
   uploadMediaForMessage,
 } from "./whatsappTemplateService.js";
+import { isOpsEnabled } from "./opsSettingsService.js";
 
 const GRAPH_BASE = "https://graph.facebook.com/v21.0";
 // Same pattern as whatsappTemplateController.js — Node's built-in globals,
@@ -31,6 +32,7 @@ const { FormData, Blob } = globalThis;
 const WHATSAPP_TEXT_LIMIT = 4096;
 
 const LINK_CODE_TTL_MINUTES = 10;
+const STAFF_CODE_TTL_HOURS = 72; // a team member may take a day or two to tap the invite
 const MAX_LINKS_PER_USER = 5;
 const SESSION_HISTORY_LIMIT = 20; // mirrors the trim handleSamvaadikChat already applies
 
@@ -67,6 +69,24 @@ export function isAssistantConfigured() {
   );
 }
 
+// ── Test mode ──────────────────────────────────────────────────────────────
+// With ASSISTANT_DRY_RUN=1 no real WhatsApp message is sent: replies are
+// logged and kept in memory (see getDryRunOutbox) so the simulator can show
+// exactly what each person would have received. Off unless the env is set.
+const dryRunOutbox = [];
+export function isDryRun() {
+  return process.env.ASSISTANT_DRY_RUN === "1";
+}
+export function getDryRunOutbox() {
+  return dryRunOutbox;
+}
+
+function waMeLink(code) {
+  const assistantNumber = process.env.ASSISTANT_WHATSAPP_BUSINESS_NUMBER;
+  if (!assistantNumber) return null;
+  return `https://wa.me/${assistantNumber}?text=${encodeURIComponent(`LINK ${code}`)}`;
+}
+
 function generateCode() {
   // 6 chars, uppercase letters + digits, unambiguous (no 0/O/1/I).
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -97,6 +117,7 @@ export async function startLinkCode(user_id) {
     .from("samvaadik_wa_links")
     .select("link_id", { count: "exact", head: true })
     .eq("user_id", user_id)
+    .eq("role", "owner") // team members' links don't use up the owner's 5 slots
     .eq("status", "active");
 
   if (countErr) throw countErr;
@@ -118,15 +139,55 @@ export async function startLinkCode(user_id) {
     .insert({ code, user_id, expires_at });
   if (error) throw error;
 
-  const assistantNumber = process.env.ASSISTANT_WHATSAPP_BUSINESS_NUMBER;
-  const prefilled = encodeURIComponent(`LINK ${code}`);
   return {
     code,
     expires_at,
     expires_in_minutes: LINK_CODE_TTL_MINUTES,
-    wa_me_link: assistantNumber
-      ? `https://wa.me/${assistantNumber}?text=${prefilled}`
-      : null,
+    wa_me_link: waMeLink(code),
+  };
+}
+
+/**
+ * Invite code for ONE team member. Unlike an owner's code it:
+ *  - is tied to a specific staff row, so it can only be used by that person's
+ *    phone number (checked in consumeLinkCode),
+ *  - lasts 72 hours,
+ *  - never counts toward the owner's 5-number limit.
+ * Any older unused code for the same person is cancelled.
+ */
+export async function createStaffCode(owner_user_id, staff_id, role = "staff") {
+  if (!isAssistantConfigured()) {
+    const err = new Error(
+      "The WhatsApp Assistant is not available yet. Please try again later.",
+    );
+    err.code = "ASSISTANT_NOT_CONFIGURED";
+    throw err;
+  }
+  const now = new Date().toISOString();
+  const { error: cancelErr } = await supabase
+    .from("samvaadik_wa_link_codes")
+    .update({ used_at: now })
+    .eq("staff_id", staff_id)
+    .is("used_at", null);
+  if (cancelErr) throw cancelErr;
+
+  const code = generateCode();
+  const expires_at = new Date(
+    Date.now() + STAFF_CODE_TTL_HOURS * 60 * 60 * 1000,
+  ).toISOString();
+  const { error } = await supabase.from("samvaadik_wa_link_codes").insert({
+    code,
+    user_id: owner_user_id,
+    expires_at,
+    role: role === "manager" ? "manager" : "staff",
+    staff_id,
+  });
+  if (error) throw error;
+  return {
+    code,
+    expires_at,
+    expires_in_hours: STAFF_CODE_TTL_HOURS,
+    wa_me_link: waMeLink(code),
   };
 }
 
@@ -135,6 +196,7 @@ export async function listLinksForUser(user_id) {
     .from("samvaadik_wa_links")
     .select("link_id, wa_id, status, linked_at, unlinked_at")
     .eq("user_id", user_id)
+    .eq("role", "owner") // team members are shown on the Team page instead
     .order("linked_at", { ascending: false });
   if (error) throw error;
   return data || [];
@@ -159,7 +221,7 @@ export async function unlinkLink(link_id, user_id) {
 export async function getLinkByWaId(wa_id) {
   const { data, error } = await supabase
     .from("samvaadik_wa_links")
-    .select("link_id, user_id, wa_id, status")
+    .select("link_id, user_id, wa_id, status, role, staff_id")
     .eq("wa_id", wa_id)
     .eq("status", "active")
     .maybeSingle();
@@ -181,14 +243,56 @@ export async function consumeLinkCode(rawCode, wa_id) {
 
   const { data: codeRow, error: codeErr } = await supabase
     .from("samvaadik_wa_link_codes")
-    .select("code, user_id, expires_at, used_at")
+    .select("code, user_id, expires_at, used_at, role, staff_id")
     .eq("code", code)
     .maybeSingle();
   if (codeErr) throw codeErr;
   if (!codeRow) return { error: "NOT_FOUND" };
-  if (codeRow.used_at) return { error: "ALREADY_USED" };
+  const codeRole = codeRow.role || "owner";
+  if (codeRow.used_at) return { error: "ALREADY_USED", role: codeRole };
   if (new Date(codeRow.expires_at).getTime() < Date.now()) {
-    return { error: "EXPIRED" };
+    return { error: "EXPIRED", role: codeRole };
+  }
+
+  // All safety checks happen BEFORE the code is used up, so a wrong attempt
+  // (for example a forwarded invite) never burns the real person's code.
+  const { data: existing, error: existingErr } = await supabase
+    .from("samvaadik_wa_links")
+    .select("link_id, user_id, role, staff_id")
+    .eq("wa_id", wa_id)
+    .eq("status", "active")
+    .maybeSingle();
+  if (existingErr) throw existingErr;
+
+  if (codeRole !== "owner") {
+    // Team-member invite
+    if (!(await isOpsEnabled(codeRow.user_id))) {
+      return { error: "OPS_OFF", role: codeRole };
+    }
+    const { data: staff, error: staffErr } = await supabase
+      .from("ops_staff")
+      .select("staff_id, owner_user_id, phone, status, role")
+      .eq("staff_id", codeRow.staff_id)
+      .maybeSingle();
+    if (staffErr) throw staffErr;
+    if (
+      !staff ||
+      staff.status === "removed" ||
+      staff.owner_user_id !== codeRow.user_id
+    ) {
+      return { error: "STAFF_NOT_FOUND", role: codeRole };
+    }
+    if (normalizeWaId(staff.phone) !== wa_id) {
+      return { error: "WRONG_NUMBER", role: codeRole };
+    }
+    // This number already belongs to someone else (an account owner or
+    // another person's team link) — never take it over.
+    if (existing && existing.staff_id !== codeRow.staff_id) {
+      return { error: "ALREADY_LINKED", role: codeRole };
+    }
+  } else if (existing && existing.role && existing.role !== "owner") {
+    // An owner code from a number that is currently a team member somewhere.
+    return { error: "TEAM_NUMBER", role: codeRole };
   }
 
   // Mark the code used first (best-effort single-use guarantee under
@@ -202,7 +306,7 @@ export async function consumeLinkCode(rawCode, wa_id) {
     .select("code")
     .maybeSingle();
   if (claimErr) throw claimErr;
-  if (!claimed) return { error: "ALREADY_USED" };
+  if (!claimed) return { error: "ALREADY_USED", role: codeRole };
 
   const { data: link, error: linkErr } = await supabase
     .from("samvaadik_wa_links")
@@ -213,10 +317,12 @@ export async function consumeLinkCode(rawCode, wa_id) {
         status: "active",
         linked_at: new Date().toISOString(),
         unlinked_at: null,
+        role: codeRole,
+        staff_id: codeRole === "owner" ? null : codeRow.staff_id,
       },
       { onConflict: "wa_id" },
     )
-    .select("link_id, user_id")
+    .select("link_id, user_id, role, staff_id")
     .single();
   if (linkErr) throw linkErr;
 
@@ -225,7 +331,12 @@ export async function consumeLinkCode(rawCode, wa_id) {
   // over history from the previous link.
   await clearSession(link.link_id);
 
-  return { user_id: link.user_id, link_id: link.link_id };
+  return {
+    user_id: link.user_id,
+    link_id: link.link_id,
+    role: link.role || "owner",
+    staff_id: link.staff_id || null,
+  };
 }
 
 // ─── Session history (per linked number, not per account — see migration) ──
@@ -512,6 +623,7 @@ export async function attachMediaToExistingTemplate(user_id, wt_id, media_id) {
 export async function markReadWithTyping(messageId) {
   const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
   const token = process.env.ASSISTANT_WA_TOKEN;
+  if (isDryRun()) return;
   if (!messageId || !phoneNumberId || !token) return;
   try {
     await axios.post(
@@ -562,6 +674,12 @@ function splitForWhatsApp(text) {
  * already returned 200 to Meta and there is no HTTP response left to fail.
  */
 export async function sendAssistantWhatsAppText(to, text) {
+  if (isDryRun()) {
+    const body = String(text || "").trim() || "(empty reply)";
+    dryRunOutbox.push({ to, text: body });
+    console.log(`[DRY RUN] reply to ${to}:\n${body}\n`);
+    return;
+  }
   const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
   const token = process.env.ASSISTANT_WA_TOKEN;
   if (!phoneNumberId || !token) {

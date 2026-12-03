@@ -33,6 +33,7 @@ import publicApiRoutes from "./routes/publicApiRoutes.js";
 import notificationRoutes from "./routes/notificationRoutes.js";
 import autoPayRoutes from "./routes/autoPayRoutes.js";
 import subscriptionRenewalRoutes from "./routes/subscriptionRenewalRoutes.js";
+import opsRoutes from "./routes/opsRoutes.js";
 
 const app = express();
 app.use(
@@ -122,6 +123,9 @@ app.use("/v1", publicApiRoutes);
 
 //agent routes
 app.use("/api/agents", agentRoutes);
+
+//Team / Operations Assistant routes (feature is off unless switched on per account)
+app.use("/api/ops", opsRoutes);
 
 //notification routes
 app.use("/api", notificationRoutes);

@@ -38,6 +38,11 @@ import {
   uploadMediaForTemplateHeader,
   attachMediaToExistingTemplate,
 } from "../services/samvaadikWaService.js";
+import {
+  handleTeamMemberMessage,
+  onTeamMemberLinked,
+  teamInviteProblem,
+} from "./opsAssistantController.js";
 
 // ── Dashboard endpoints (Kinde-authed) ──────────────────────────────────────
 
@@ -500,6 +505,19 @@ export async function processAssistantInbound(value) {
       return;
     }
 
+    // Team members (staff / managers added from the Team page) are handled
+    // separately and NEVER reach the marketing assistant below, which acts with
+    // the owner's account. "LINK XXXXXX" messages are left to the link flow.
+    const isLinkMessage =
+      message.type === "text" && LINK_CODE_RE.test(message.text?.body || "");
+    if (!isLinkMessage) {
+      const teamLink = await getLinkByWaId(from);
+      if (teamLink?.role && teamLink.role !== "owner") {
+        await handleTeamMemberMessage(teamLink, from, message);
+        return;
+      }
+    }
+
     // Documents (CSV/Excel contact lists, or anything offered as a template
     // header) and images/videos (template headers) are handled directly here
     // — downloaded, parsed/uploaded, and confirmed over plain text — rather
@@ -541,6 +559,10 @@ export async function processAssistantInbound(value) {
     const linkMatch = text.match(LINK_CODE_RE);
     if (linkMatch) {
       const result = await consumeLinkCode(linkMatch[1], from);
+      if (result.error && result.role && result.role !== "owner") {
+        await sendAssistantWhatsAppText(from, teamInviteProblem(result.error));
+        return;
+      }
       if (result.error) {
         const reason =
           {
@@ -548,11 +570,17 @@ export async function processAssistantInbound(value) {
             ALREADY_USED: "That code has already been used.",
             EXPIRED: "That code has expired.",
             EMPTY_CODE: "That code looks empty.",
+            TEAM_NUMBER:
+              "This number is registered as a team member, so it can't be linked as an account owner.",
           }[result.error] || "That code isn't valid.";
         await sendAssistantWhatsAppText(
           from,
           `${reason} Get a new code from the Samvaadik dashboard (Integrations → WhatsApp Assistant) and try again.`,
         );
+        return;
+      }
+      if (result.role && result.role !== "owner") {
+        await onTeamMemberLinked(result, from);
         return;
       }
       await sendAssistantWhatsAppText(
