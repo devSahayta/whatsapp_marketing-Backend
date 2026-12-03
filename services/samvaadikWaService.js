@@ -716,3 +716,48 @@ export async function sendAssistantWhatsAppText(to, text) {
     }
   }
 }
+
+/**
+ * Like sendAssistantWhatsAppText, but tells the caller whether the message
+ * was really accepted by WhatsApp (single message, no splitting). Used for
+ * messages to team members where we must not pretend a send worked: outside
+ * the 24-hour window WhatsApp refuses free-text messages.
+ */
+export async function sendAssistantTextStrict(to, text) {
+  const body =
+    String(text || "")
+      .trim()
+      .slice(0, 4000) || "(empty message)";
+  if (isDryRun()) {
+    dryRunOutbox.push({ to, text: body });
+    console.log(`[DRY RUN] message to ${to}:\n${body}\n`);
+    return { ok: true };
+  }
+  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
+  const token = process.env.ASSISTANT_WA_TOKEN;
+  if (!phoneNumberId || !token) {
+    return { ok: false, error: "assistant number not configured" };
+  }
+  try {
+    await axios.post(
+      `${GRAPH_BASE}/${phoneNumberId}/messages`,
+      { messaging_product: "whatsapp", to, type: "text", text: { body } },
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        timeout: 15000,
+      },
+    );
+    return { ok: true };
+  } catch (err) {
+    const e = err.response?.data?.error;
+    console.warn(
+      "[SamvaadikWA] strict send failed:",
+      e?.code,
+      e?.message || err.message,
+    );
+    return { ok: false, error: e?.message || err.message, code: e?.code };
+  }
+}

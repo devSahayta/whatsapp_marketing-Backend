@@ -12,7 +12,11 @@
 import {
   sendAssistantWhatsAppText,
   markReadWithTyping,
+  getSessionMessages,
+  saveSessionMessages,
+  clearSession,
 } from "../services/samvaadikWaService.js";
+import { runOpsAssistant } from "../services/opsAiService.js";
 import { isOpsEnabled } from "../services/opsSettingsService.js";
 import {
   getStaffById,
@@ -24,6 +28,7 @@ import {
 const YES_RE =
   /^\s*(yes|y|yeah|yep|ok|okay|i agree|agree|agreed|sure|haan|han|ha)\s*[.!]?\s*$/i;
 const NO_RE = /^\s*(no|n|nope|no thanks|dont|don't|do not)\s*[.!]?\s*$/i;
+const RESET_RE = /^\s*(reset|new chat|start over|clear)\s*[.!]?\s*$/i;
 const STOP_RE =
   /^\s*(stop|leave|opt ?out|unsubscribe|remove me|leave team)\s*[.!]?\s*$/i;
 
@@ -168,11 +173,46 @@ export async function handleTeamMemberMessage(link, from, message) {
     return;
   }
 
-  // Active member. Phase 1 has no tasks or updates yet, so give a holding reply.
-  await sendAssistantWhatsAppText(
-    from,
-    `Hi ${staff.name}, you're connected to ${business}. ` +
-      `Tasks and daily updates are being set up and will be available here soon.\n\n` +
-      `Send *STOP* any time to leave the team.`,
-  );
+  // Active member: the Team assistant (AI) takes it from here.
+  if (RESET_RE.test(text)) {
+    await clearSession(link.link_id);
+    await sendAssistantWhatsAppText(
+      from,
+      "Started a fresh chat. What can I help with?",
+    );
+    return;
+  }
+  if (!text) {
+    await sendAssistantWhatsAppText(from, "Could you say that again as text?");
+    return;
+  }
+
+  const history = await getSessionMessages(link.link_id);
+  // Meta can deliver the same message twice; never run (or charge) it twice.
+  if (message.id && history.some((m) => m.wamid === message.id)) return;
+
+  const withUser = [
+    ...history,
+    { role: "user", content: text, wamid: message.id || null },
+  ];
+  await saveSessionMessages(link.link_id, withUser);
+
+  const result = await runOpsAssistant({
+    owner_user_id: link.user_id,
+    actor: {
+      staff_id: staff.staff_id,
+      role: staff.role === "manager" ? "manager" : "staff",
+      name: staff.name,
+    },
+    businessName: business,
+    history: withUser,
+  });
+
+  await sendAssistantWhatsAppText(from, result.text);
+  if (!result.paused) {
+    await saveSessionMessages(link.link_id, [
+      ...withUser,
+      { role: "assistant", content: result.text },
+    ]);
+  }
 }

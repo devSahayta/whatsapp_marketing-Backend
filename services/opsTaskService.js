@@ -1,0 +1,343 @@
+// services/opsTaskService.js
+//
+// Team (Operations Assistant) – tasks and work updates. Every function takes
+// the OWNER's user_id first and filters by it, so a business can only ever
+// see its own tasks, updates and people. Who is acting (and their role) is
+// decided by the server from the WhatsApp number, never by the AI.
+
+import { supabase } from "../config/supabase.js";
+import {
+  sendAssistantTextStrict,
+  normalizeWaId,
+} from "./samvaadikWaService.js";
+
+export const TASK_STATUSES = ["open", "in_progress", "done", "cancelled"];
+export const PRIORITIES = ["low", "normal", "high"];
+
+const TITLE_MIN = 3;
+const TITLE_MAX = 200;
+const TEXT_MAX = 1000;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export class OpsInputError extends Error {}
+
+const norm = (s) =>
+  String(s || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+export function formatIst(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  }).format(d);
+}
+
+/** Accepts an ISO time (with offset) or a plain date (treated as 6 pm IST). */
+export function parseDue(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "")
+    return null;
+  let s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) s = `${s}T18:00:00+05:30`;
+  else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(s)) s = `${s}+05:30`;
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) {
+    throw new OpsInputError("I couldn't understand that due time.");
+  }
+  if (d.getTime() < Date.now() - 5 * 60 * 1000) {
+    throw new OpsInputError("That due time is in the past.");
+  }
+  return d.toISOString();
+}
+
+// ── People ──────────────────────────────────────────────────────────────────
+
+/** Team members who have agreed and can be given work. */
+export async function listActiveStaff(owner_user_id) {
+  const { data, error } = await supabase
+    .from("ops_staff")
+    .select("staff_id, name, phone, role")
+    .eq("owner_user_id", owner_user_id)
+    .eq("status", "active")
+    .order("created_at", { ascending: true });
+  if (error) throw error;
+  return data || [];
+}
+
+/** Finds one person by (part of) a name. */
+export function matchStaffByName(staffList, query) {
+  const q = norm(query);
+  if (!q) return { none: true };
+  const tiers = [
+    (s) => norm(s.name) === q,
+    (s) =>
+      norm(s.name)
+        .split(" ")
+        .some((w) => w === q),
+    (s) =>
+      norm(s.name)
+        .split(" ")
+        .some((w) => w.startsWith(q)),
+    (s) => norm(s.name).includes(q),
+  ];
+  for (const test of tiers) {
+    const hits = staffList.filter(test);
+    if (hits.length === 1) return { staff: hits[0] };
+    if (hits.length > 1) return { ambiguous: hits };
+  }
+  return { none: true };
+}
+
+async function staffNameMap(owner_user_id) {
+  const { data, error } = await supabase
+    .from("ops_staff")
+    .select("staff_id, name")
+    .eq("owner_user_id", owner_user_id);
+  if (error) throw error;
+  return new Map((data || []).map((s) => [s.staff_id, s.name]));
+}
+
+// ── Tasks ───────────────────────────────────────────────────────────────────
+
+function shapeTask(t, names) {
+  return {
+    task_id: t.task_id,
+    title: t.title,
+    details: t.details || undefined,
+    status: t.status,
+    priority: t.priority,
+    assigned_to: names.get(t.assigned_to) || "someone",
+    due: formatIst(t.due_at) || undefined,
+  };
+}
+
+export async function createTask(
+  owner_user_id,
+  { title, details, assignee, createdBy = null, due, priority },
+) {
+  const cleanTitle = String(title || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleanTitle.length < TITLE_MIN) {
+    throw new OpsInputError("The task needs a short title.");
+  }
+  const due_at = parseDue(due);
+  const { data, error } = await supabase
+    .from("ops_tasks")
+    .insert({
+      owner_user_id,
+      title: cleanTitle.slice(0, TITLE_MAX),
+      details: details ? String(details).trim().slice(0, TEXT_MAX) : null,
+      assigned_to: assignee.staff_id,
+      created_by: createdBy,
+      priority: PRIORITIES.includes(priority) ? priority : "normal",
+      due_at,
+    })
+    .select("*")
+    .single();
+  if (error) throw error;
+  const names = await staffNameMap(owner_user_id);
+  return { raw: data, task: shapeTask(data, names) };
+}
+
+/**
+ * Lists tasks. `assignedTo` limits to one person's tasks. Default statuses
+ * are the unfinished ones.
+ */
+export async function listTasks(
+  owner_user_id,
+  { assignedTo = null, statuses = ["open", "in_progress"], limit = 30 } = {},
+) {
+  let q = supabase
+    .from("ops_tasks")
+    .select("*")
+    .eq("owner_user_id", owner_user_id)
+    .in("status", statuses)
+    .order("created_at", { ascending: false })
+    .limit(Math.min(limit, 50));
+  if (assignedTo) q = q.eq("assigned_to", assignedTo);
+  const { data, error } = await q;
+  if (error) throw error;
+  const names = await staffNameMap(owner_user_id);
+  return (data || []).map((t) => shapeTask(t, names));
+}
+
+/**
+ * Finds ONE task from an id or a few words of its title.
+ * `onlyAssignedTo` (staff) restricts the search to that person's own tasks.
+ */
+export async function resolveTask(
+  owner_user_id,
+  ref,
+  { onlyAssignedTo = null } = {},
+) {
+  const key = String(ref || "").trim();
+  if (!key) return { error: "Which task do you mean?" };
+
+  let q = supabase
+    .from("ops_tasks")
+    .select("*")
+    .eq("owner_user_id", owner_user_id);
+  if (onlyAssignedTo) q = q.eq("assigned_to", onlyAssignedTo);
+
+  if (UUID_RE.test(key)) {
+    const { data, error } = await q.eq("task_id", key).maybeSingle();
+    if (error) throw error;
+    return data ? { task: data } : { error: "I couldn't find that task." };
+  }
+
+  const { data, error } = await q
+    .in("status", ["open", "in_progress"])
+    .order("created_at", { ascending: false })
+    .limit(100);
+  if (error) throw error;
+  const rows = data || [];
+  const k = norm(key);
+  const words = k.split(" ").filter(Boolean);
+  let hits = rows.filter((t) => norm(t.title) === k);
+  if (!hits.length) {
+    hits = rows.filter((t) => words.every((w) => norm(t.title).includes(w)));
+  }
+  if (hits.length === 1) return { task: hits[0] };
+  const names = await staffNameMap(owner_user_id);
+  if (hits.length > 1) {
+    return {
+      error: "More than one task matches. Ask which one.",
+      candidates: hits.slice(0, 5).map((t) => shapeTask(t, names)),
+    };
+  }
+  return { error: "I couldn't find an open task like that." };
+}
+
+export async function setTaskStatus(owner_user_id, task, status) {
+  const patch = {
+    status,
+    completed_at: status === "done" ? new Date().toISOString() : null,
+    updated_at: new Date().toISOString(),
+  };
+  const { data, error } = await supabase
+    .from("ops_tasks")
+    .update(patch)
+    .eq("task_id", task.task_id)
+    .eq("owner_user_id", owner_user_id)
+    .select("*")
+    .single();
+  if (error) throw error;
+  const names = await staffNameMap(owner_user_id);
+  return { raw: data, task: shapeTask(data, names) };
+}
+
+// ── Work updates ────────────────────────────────────────────────────────────
+
+export async function addUpdate(
+  owner_user_id,
+  { staff_id, text, kind = "update", task_id = null },
+) {
+  const body = String(text || "")
+    .trim()
+    .slice(0, TEXT_MAX);
+  if (!body) throw new OpsInputError("There is nothing to save.");
+  const { data, error } = await supabase
+    .from("ops_updates")
+    .insert({
+      owner_user_id,
+      staff_id,
+      task_id,
+      kind: ["update", "blocker", "note", "checkin"].includes(kind)
+        ? kind
+        : "update",
+      body,
+      source: "text",
+    })
+    .select("update_id, kind, created_at")
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+export async function listUpdates(
+  owner_user_id,
+  { staffId = null, days = 1, limit = 40 } = {},
+) {
+  const d = Math.min(Math.max(Number(days) || 1, 1), 7);
+  const since = new Date(Date.now() - d * 24 * 60 * 60 * 1000).toISOString();
+  let q = supabase
+    .from("ops_updates")
+    .select("staff_id, kind, body, created_at, task_id")
+    .eq("owner_user_id", owner_user_id)
+    .gte("created_at", since)
+    .order("created_at", { ascending: false })
+    .limit(Math.min(limit, 60));
+  if (staffId) q = q.eq("staff_id", staffId);
+  const { data, error } = await q;
+  if (error) throw error;
+  const names = await staffNameMap(owner_user_id);
+  return (data || []).map((u) => ({
+    person: names.get(u.staff_id) || "someone",
+    kind: u.kind,
+    text: String(u.body).slice(0, 300),
+    when: formatIst(u.created_at),
+  }));
+}
+
+// ── Messages to people (best effort) ────────────────────────────────────────
+
+/**
+ * WhatsApp only lets us send a free-text message to someone who has written
+ * to us in the last 24 hours. If that window is closed the send fails; we
+ * report it instead of pretending it worked (reminder templates in Phase 3
+ * will cover this).
+ */
+export async function notifyStaffMember(staff, text) {
+  const to = normalizeWaId(staff?.phone);
+  if (!to) return { ok: false, error: "no phone number" };
+  return sendAssistantTextStrict(to, text);
+}
+
+export async function waIdsForOwner(owner_user_id) {
+  const { data, error } = await supabase
+    .from("samvaadik_wa_links")
+    .select("wa_id")
+    .eq("user_id", owner_user_id)
+    .eq("role", "owner")
+    .eq("status", "active");
+  if (error) throw error;
+  return (data || []).map((r) => r.wa_id);
+}
+
+/** Tell whoever created a task that it is done (best effort). */
+export async function notifyTaskCreator(owner_user_id, rawTask, text) {
+  try {
+    if (rawTask.created_by) {
+      const { data } = await supabase
+        .from("ops_staff")
+        .select("phone, status")
+        .eq("staff_id", rawTask.created_by)
+        .maybeSingle();
+      if (data && data.status === "active") {
+        return await notifyStaffMember(data, text);
+      }
+      return { ok: false, error: "creator not active" };
+    }
+    const ids = await waIdsForOwner(owner_user_id);
+    let ok = false;
+    for (const id of ids) {
+      const r = await sendAssistantTextStrict(id, text);
+      ok = ok || r.ok;
+    }
+    return { ok };
+  } catch (err) {
+    console.error("[OpsTasks] notifyTaskCreator failed:", err);
+    return { ok: false, error: err.message };
+  }
+}

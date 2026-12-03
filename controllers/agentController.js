@@ -4,6 +4,9 @@ import { supabase } from "../config/supabase.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { ANTHROPIC_API_KEY } from "../config/anthropic.js";
 import { executeTool, toolsForChannel } from "../agents/agentTools.js";
+import { opsToolsFor, executeOpsTool } from "../agents/opsTools.js";
+import { isOpsEnabled } from "../services/opsSettingsService.js";
+import { getBusinessName } from "../services/opsService.js";
 import { randomUUID } from "crypto";
 import { createGroupFromContacts } from "../services/groupImportService.js";
 import { dashboardLinkForResult } from "../utils/dashboardLinks.js";
@@ -654,6 +657,10 @@ OTHER RULES:
 // a second system block placed AFTER the cache breakpoint. Putting the time
 // inside the static text (as this used to) would change the prompt every
 // minute and make the cache miss almost every time.
+const OPS_OWNER_PROMPT = `
+
+TEAM FEATURE (switched on for this account): you can also manage the owner's team's work with the ops_ tools (ops_list_staff, ops_assign_task, ops_team_tasks, ops_team_updates, ops_update_task). Use them when the owner talks about their team members' tasks or work updates. Give a task only when who and what are clear. Write deadlines as ISO 8601 with +05:30. Team members are NOT contacts or customers: never send marketing messages or campaigns to them with these tools. Keep replies short.`;
+
 function buildTimeContext() {
   const nowUtc = new Date();
 
@@ -1205,7 +1212,22 @@ export async function runSamvaadikAssistant({
   const confirmedSendTool = forceToolUse ? pendingSendTool : null;
   const confirmedMessagePreview = !!confirmedSendTool;
 
-  const tools = toolsForChannel(channel);
+  let tools = toolsForChannel(channel);
+  // Team feature: only when it has been switched on for this account, the
+  // owner's WhatsApp assistant also gets the team task tools. For every other
+  // account the tools and the prompt are exactly as before.
+  let opsActor = null;
+  if (channel === "whatsapp") {
+    try {
+      if (await isOpsEnabled(user_id)) {
+        tools = [...tools, ...opsToolsFor("owner")];
+        dynamicContext += OPS_OWNER_PROMPT;
+        opsActor = { staff_id: null, role: "owner", name: null };
+      }
+    } catch (err) {
+      console.error("[SamvaadikAI] team feature check failed:", err);
+    }
+  }
   const toolNames = new Set(tools.map((t) => t.name));
 
   // Raw arrays from the most recent list_groups/list_templates call this
@@ -1409,14 +1431,24 @@ export async function runSamvaadikAssistant({
               JSON.stringify(block.input),
             );
             // Only tools offered on this channel may run (defence in depth)
-            const result = toolNames.has(block.name)
-              ? await executeTool(
-                  block.name,
-                  block.input,
-                  user_id,
-                  channelContext,
-                )
-              : { error: `Tool ${block.name} is not available here.` };
+            let result;
+            if (!toolNames.has(block.name)) {
+              result = { error: `Tool ${block.name} is not available here.` };
+            } else if (block.name.startsWith("ops_") && opsActor) {
+              if (!opsActor.name)
+                opsActor.name = await getBusinessName(user_id);
+              result = await executeOpsTool(block.name, block.input, {
+                owner_user_id: user_id,
+                actor: opsActor,
+              });
+            } else {
+              result = await executeTool(
+                block.name,
+                block.input,
+                user_id,
+                channelContext,
+              );
+            }
             if (block.name === "create_group_from_upload") {
               groupUploadResult = result || { error: "No result" };
             }
