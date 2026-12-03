@@ -75,12 +75,16 @@ export async function listStaff(owner_user_id) {
 }
 
 function inviteFor(name, businessName, invite) {
-  const who = name ? `Hi ${name}, ` : "Hi, ";
+  const who = name ? `Hi ${name}` : "Hi";
   return {
     ...invite,
     share_text:
-      `${who}${businessName} is using Samvaadik on WhatsApp for daily work updates. ` +
-      `Please tap this link and press Send on the message that opens: ${invite.wa_me_link}`,
+      `${who}, ${businessName} is adding you to Samvaadik, a work assistant on WhatsApp for tasks and daily updates.\n\n` +
+      `To join:\n` +
+      `1. Tap this link: ${invite.wa_me_link}\n` +
+      `2. WhatsApp opens with a message already typed. Just press Send.\n` +
+      `3. Reply YES when you are asked.\n\n` +
+      `The link works only from this number and expires in ${invite.expires_in_hours} hours.`,
   };
 }
 
