@@ -14,6 +14,7 @@ import {
 export const TASK_STATUSES = ["open", "in_progress", "done", "cancelled"];
 export const PRIORITIES = ["low", "normal", "high"];
 
+const DUPLICATE_WINDOW_MS = 15 * 60 * 1000;
 const TITLE_MIN = 3;
 const TITLE_MAX = 200;
 const TEXT_MAX = 1000;
@@ -132,6 +133,24 @@ export async function createTask(
     throw new OpsInputError("The task needs a short title.");
   }
   const due_at = parseDue(due);
+
+  // The same task for the same person in the last 15 minutes is a repeat
+  // (the AI or a re-sent message), not a new task.
+  const recentSince = new Date(Date.now() - DUPLICATE_WINDOW_MS).toISOString();
+  const { data: recent, error: recentErr } = await supabase
+    .from("ops_tasks")
+    .select("*")
+    .eq("owner_user_id", owner_user_id)
+    .eq("assigned_to", assignee.staff_id)
+    .in("status", ["open", "in_progress"])
+    .gte("created_at", recentSince);
+  if (recentErr) throw recentErr;
+  const same = (recent || []).find((t) => norm(t.title) === norm(cleanTitle));
+  if (same) {
+    const names = await staffNameMap(owner_user_id);
+    return { raw: same, task: shapeTask(same, names), duplicate: true };
+  }
+
   const { data, error } = await supabase
     .from("ops_tasks")
     .insert({
@@ -247,6 +266,19 @@ export async function addUpdate(
     .trim()
     .slice(0, TEXT_MAX);
   if (!body) throw new OpsInputError("There is nothing to save.");
+
+  // Same words from the same person in the last 15 minutes: already saved.
+  const recentSince = new Date(Date.now() - DUPLICATE_WINDOW_MS).toISOString();
+  const { data: recent, error: recentErr } = await supabase
+    .from("ops_updates")
+    .select("update_id, kind, created_at, body")
+    .eq("owner_user_id", owner_user_id)
+    .eq("staff_id", staff_id)
+    .gte("created_at", recentSince);
+  if (recentErr) throw recentErr;
+  const same = (recent || []).find((u) => norm(u.body) === norm(body));
+  if (same) return { ...same, duplicate: true };
+
   const { data, error } = await supabase
     .from("ops_updates")
     .insert({

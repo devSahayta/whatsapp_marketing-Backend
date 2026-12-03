@@ -210,9 +210,14 @@ export async function handleTeamMemberMessage(link, from, message) {
 
   await sendAssistantWhatsAppText(from, result.text);
   if (!result.paused) {
+    // The saved chat keeps a short record of what was REALLY done (not shown
+    // to the person), so the AI never has to guess from its own wording.
+    const record = result.actions?.length
+      ? `\n\n[system record: ${result.actions.join("; ")}]`
+      : "";
     await saveSessionMessages(link.link_id, [
       ...withUser,
-      { role: "assistant", content: result.text },
+      { role: "assistant", content: result.text + record },
     ]);
   }
 }

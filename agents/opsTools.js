@@ -234,7 +234,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
           if (r.error) return r;
           task_id = r.task.task_id;
         }
-        await addUpdate(owner_user_id, {
+        const u = await addUpdate(owner_user_id, {
           staff_id: actor.staff_id,
           text: input.text,
           kind: input.kind === "blocker" ? "blocker" : "update",
@@ -243,6 +243,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
         return {
           saved: true,
           kind: input.kind === "blocker" ? "blocker" : "update",
+          already_saved: u.duplicate ? true : undefined,
         };
       }
 
@@ -287,7 +288,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
         const list = await listActiveStaff(owner_user_id);
         const p = pickStaff(list, input.assignee);
         if (p.error) return p;
-        const { raw, task } = await createTask(owner_user_id, {
+        const { raw, task, duplicate } = await createTask(owner_user_id, {
           title: input.title,
           details: input.details,
           assignee: p.staff,
@@ -295,6 +296,15 @@ export async function executeOpsTool(name, input = {}, ctx) {
           due: input.due,
           priority: input.priority,
         });
+        if (duplicate) {
+          // Already given a moment ago: do not create it or message them again.
+          return {
+            assigned: true,
+            already_existed: true,
+            task,
+            note: "This exact task was already given a moment ago, so nothing new was created and they were not messaged again.",
+          };
+        }
         const n = await notifyStaffMember(
           p.staff,
           `New task from ${actor.name || "your manager"}:\n*${raw.title}*` +
