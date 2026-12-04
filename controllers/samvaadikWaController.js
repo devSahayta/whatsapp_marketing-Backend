@@ -37,12 +37,20 @@ import {
   downloadAssistantMedia,
   uploadMediaForTemplateHeader,
   attachMediaToExistingTemplate,
+  touchLastInbound,
 } from "../services/samvaadikWaService.js";
 import {
   handleTeamMemberMessage,
   onTeamMemberLinked,
   teamInviteProblem,
 } from "./opsAssistantController.js";
+import {
+  opsPayloadOf,
+  buttonLabelOf,
+  handleOpsButton,
+} from "../services/opsButtonService.js";
+import { isOpsEnabled } from "../services/opsSettingsService.js";
+import { getBusinessName } from "../services/opsService.js";
 
 // ── Dashboard endpoints (Kinde-authed) ──────────────────────────────────────
 
@@ -505,6 +513,11 @@ export async function processAssistantInbound(value) {
       return;
     }
 
+    // WhatsApp's 24-hour window starts from this message: remember it so
+    // later messages we send on our own (Team reminders, daily messages)
+    // know whether a normal text is allowed or a template is needed.
+    await touchLastInbound(from);
+
     // Team members (staff / managers added from the Team page) are handled
     // separately and NEVER reach the marketing assistant below, which acts with
     // the owner's account. "LINK XXXXXX" messages are left to the link flow.
@@ -611,6 +624,30 @@ export async function processAssistantInbound(value) {
         "Could you say that again as text?",
       );
       return;
+    }
+
+    // The owner tapped a button on a Team template (daily summary, "task
+    // not done" alert): a fixed reply, never the marketing assistant.
+    const opsPayload = opsPayloadOf(message);
+    if (opsPayload && (await isOpsEnabled(link.user_id))) {
+      const history = await getSessionMessages(link.link_id);
+      if (message.id && history.some((m) => m.wamid === message.id)) return;
+      const reply = await handleOpsButton({
+        role: "owner",
+        owner_user_id: link.user_id,
+        staff: null,
+        business: await getBusinessName(link.user_id),
+        payload: opsPayload,
+      });
+      if (reply) {
+        await sendAssistantWhatsAppText(from, reply);
+        await saveSessionMessages(link.link_id, [
+          ...history,
+          { role: "user", content: buttonLabelOf(message), wamid: message.id || null },
+          { role: "assistant", content: reply },
+        ]);
+        return;
+      }
     }
 
     if (RESET_RE.test(text)) {

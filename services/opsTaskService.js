@@ -7,11 +7,10 @@
 
 import { supabase } from "../config/supabase.js";
 import {
-  sendAssistantTextStrict,
-  normalizeWaId,
   getSessionMessages,
   saveSessionMessages,
 } from "./samvaadikWaService.js";
+import { reachStaff, reachOwner } from "./opsNotifyService.js";
 
 export const TASK_STATUSES = ["open", "in_progress", "done", "cancelled"];
 export const PRIORITIES = ["low", "normal", "high"];
@@ -292,6 +291,15 @@ export async function setTaskStatus(owner_user_id, task, status) {
     .select("*")
     .single();
   if (error) throw error;
+  if (status === "done" || status === "cancelled") {
+    // Its waiting reminders (and follow-ups) are no longer needed.
+    const { error: remErr } = await supabase
+      .from("ops_reminders")
+      .update({ status: "cancelled", last_error: "task closed" })
+      .eq("task_id", data.task_id)
+      .eq("status", "pending");
+    if (remErr) console.error("[OpsTasks] reminder cancel failed:", remErr);
+  }
   const names = await staffNameMap(owner_user_id);
   return { raw: data, task: shapeTask(data, names) };
 }
@@ -366,16 +374,15 @@ export async function listUpdates(
 
 /**
  * WhatsApp only lets us send a free-text message to someone who has written
- * to us in the last 24 hours. If that window is closed the send fails; we
- * report it instead of pretending it worked (reminder templates in Phase 3
- * will cover this).
+ * to us in the last 24 hours. Inside that window the text is sent; outside it
+ * the template is sent if one is given, otherwise nothing is sent and we
+ * report it instead of pretending it worked. (opsNotifyService decides, and
+ * also saves what was sent into the person's chat.)
+ *
+ * template: optional { name, params, payloads } — see opsNotifyService.
  */
-export async function notifyStaffMember(staff, text) {
-  const to = normalizeWaId(staff?.phone);
-  if (!to) return { ok: false, error: "no phone number" };
-  const r = await sendAssistantTextStrict(to, text);
-  if (r?.ok) await rememberInChat(to, text);
-  return r;
+export async function notifyStaffMember(staff, text, template = null) {
+  return reachStaff(staff, { text, template });
 }
 
 /**
@@ -427,14 +434,8 @@ export async function notifyTaskCreator(owner_user_id, rawTask, text) {
       }
       return { ok: false, error: "creator not active" };
     }
-    const ids = await waIdsForOwner(owner_user_id);
-    let ok = false;
-    for (const id of ids) {
-      const r = await sendAssistantTextStrict(id, text);
-      if (r.ok) await rememberInChat(id, text);
-      ok = ok || r.ok;
-    }
-    return { ok };
+    // Text only (no template for this): sent if the owner's window is open.
+    return await reachOwner(owner_user_id, { text });
   } catch (err) {
     console.error("[OpsTasks] notifyTaskCreator failed:", err);
     return { ok: false, error: err.message };

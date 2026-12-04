@@ -10,6 +10,10 @@
 //   manager  : all of the above + assign tasks, see team tasks and updates
 //   owner    : (through the main assistant) assign, see team tasks/updates,
 //              change any task. Owners have no tasks or updates of their own.
+//
+//   Reminders (Phase 3): staff set / see / cancel reminders for THEMSELVES;
+//   managers and owners for anyone on the team, and can ask to be told if a
+//   task is still not done some time after the reminder (follow-up).
 
 import {
   OpsInputError,
@@ -27,6 +31,13 @@ import {
   formatIst,
   dueLabel,
 } from "../services/opsTaskService.js";
+import {
+  createReminder,
+  listReminders,
+  cancelReminder,
+} from "../services/opsReminderService.js";
+import { getStaffById } from "../services/opsService.js";
+import { firstName, OPS_PAYLOAD } from "../services/opsNotifyService.js";
 
 const TASK_REF = {
   type: "string",
@@ -136,6 +147,72 @@ const DEFS = {
       required: [],
     },
   },
+  ops_set_reminder: {
+    name: "ops_set_reminder",
+    description:
+      "Set a reminder that is sent on WhatsApp at a given time. Use it when someone asks to be reminded, or (managers/owners) asks to remind a team member. It is sent even if the person has not written recently.",
+    input_schema: {
+      type: "object",
+      properties: {
+        person: {
+          type: "string",
+          description:
+            "Who gets the reminder: a team member's name. Leave empty when the person you are talking to wants it for themselves.",
+        },
+        when: {
+          type: "string",
+          description:
+            "When to send it, as ISO 8601 with the +05:30 offset, e.g. 2026-12-04T16:00:00+05:30. Work it out from the current time given to you. If only a day is given and no time, ask what time.",
+        },
+        message: {
+          type: "string",
+          description:
+            "What the reminder should say, short and clear, e.g. 'Call the supplier about the late delivery'.",
+        },
+        task: {
+          ...TASK_REF,
+          description:
+            "Optional: the task this reminder is about (must be that person's task).",
+        },
+        follow_up_after_minutes: {
+          type: "integer",
+          description:
+            "Managers/owners only, and only when they ask to be told if it is still not done (e.g. 'tell me if he hasn't done it by 6'): minutes after the reminder to check the task and tell them. Needs a task. 15 to 1440.",
+        },
+      },
+      required: ["when", "message"],
+    },
+  },
+  ops_list_reminders: {
+    name: "ops_list_reminders",
+    description:
+      "List reminders that are set and not sent yet. Staff see their own; managers/owners can see anyone's.",
+    input_schema: {
+      type: "object",
+      properties: {
+        person: {
+          type: "string",
+          description: "Managers/owners: optional team member's name.",
+        },
+      },
+      required: [],
+    },
+  },
+  ops_cancel_reminder: {
+    name: "ops_cancel_reminder",
+    description: "Cancel a reminder that has not been sent yet.",
+    input_schema: {
+      type: "object",
+      properties: {
+        reminder: {
+          type: "string",
+          description:
+            "A few words of the reminder's message, or its reminder_id from a list. Never invent an id.",
+        },
+      },
+      required: ["reminder"],
+    },
+  },
   ops_team_updates: {
     name: "ops_team_updates",
     description:
@@ -158,8 +235,14 @@ const DEFS = {
   },
 };
 
+const REMINDER_TOOLS = [
+  "ops_set_reminder",
+  "ops_list_reminders",
+  "ops_cancel_reminder",
+];
+
 const BY_ROLE = {
-  staff: ["ops_my_tasks", "ops_log_update", "ops_update_task"],
+  staff: ["ops_my_tasks", "ops_log_update", "ops_update_task", ...REMINDER_TOOLS],
   manager: [
     "ops_my_tasks",
     "ops_log_update",
@@ -168,6 +251,7 @@ const BY_ROLE = {
     "ops_assign_task",
     "ops_team_tasks",
     "ops_team_updates",
+    ...REMINDER_TOOLS,
   ],
   owner: [
     "ops_update_task",
@@ -175,6 +259,7 @@ const BY_ROLE = {
     "ops_assign_task",
     "ops_team_tasks",
     "ops_team_updates",
+    ...REMINDER_TOOLS,
   ],
 };
 
@@ -306,12 +391,25 @@ export async function executeOpsTool(name, input = {}, ctx) {
             note: "This exact task was already given a moment ago, so nothing new was created and they were not messaged again.",
           };
         }
+        const from = actor.name || "your manager";
+        // Full text inside the 24-hour window, the ops_task_assigned
+        // template outside it (so the person is always told).
         const n = await notifyStaffMember(
           p.staff,
-          `New task from ${actor.name || "your manager"}:\n*${raw.title}*` +
+          `New task from ${from}:\n*${raw.title}*` +
             (raw.due_at ? `\nDue: ${dueLabel(raw.due_at)}` : "") +
             (raw.details ? `\n${raw.details}` : "") +
             `\n\nReply *done* when it's finished, or tell me how it's going.`,
+          {
+            name: "ops_task_assigned",
+            params: [
+              firstName(p.staff.name),
+              from,
+              raw.title,
+              raw.due_at ? dueLabel(raw.due_at) : "no fixed deadline",
+            ],
+            payloads: [OPS_PAYLOAD.GOT_IT, OPS_PAYLOAD.SHOW_TASKS],
+          },
         );
         return {
           assigned: true,
@@ -319,7 +417,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
           assignee_notified: !!n.ok,
           note: n.ok
             ? undefined
-            : `${p.staff.name} could not be messaged right now (WhatsApp only allows a message to someone who wrote in the last 24 hours). The task is saved and they will see it when they next message.`,
+            : `${p.staff.name} could not be messaged right now. The task is saved and they will see it when they next message.`,
         };
       }
 
@@ -357,6 +455,74 @@ export async function executeOpsTool(name, input = {}, ctx) {
           days: input.days,
         });
         return { updates, count: updates.length };
+      }
+
+      case "ops_set_reminder": {
+        let target;
+        const self =
+          actor.staff_id && (await getStaffById(actor.staff_id));
+        if (input.person) {
+          const p = pickStaff(await listActiveStaff(owner_user_id), input.person);
+          if (p.error) {
+            // "me" / their own name for staff
+            if (actor.role === "staff" && self) target = self;
+            else return p;
+          } else {
+            target = { ...p.staff, owner_user_id, status: "active" };
+          }
+        } else if (self) {
+          target = self;
+        } else {
+          return { error: "Who should get the reminder?" };
+        }
+        if (actor.role === "staff" && target.staff_id !== actor.staff_id) {
+          return {
+            error:
+              "You can only set reminders for yourself. A manager can remind other people.",
+          };
+        }
+
+        let task = null;
+        if (input.task) {
+          const r = await resolveTask(owner_user_id, input.task, {
+            onlyAssignedTo: target.staff_id,
+          });
+          if (r.error) return r;
+          task = r.task;
+        }
+        const { reminder, duplicate } = await createReminder(owner_user_id, {
+          staff: target,
+          createdBy: actor.staff_id || null,
+          when: input.when,
+          message: input.message,
+          task,
+          escalateAfterMinutes: isPrivileged(actor.role)
+            ? input.follow_up_after_minutes
+            : undefined,
+        });
+        return {
+          reminder_set: true,
+          already_existed: duplicate ? true : undefined,
+          reminder,
+        };
+      }
+
+      case "ops_list_reminders": {
+        let staffId = null;
+        if (actor.role === "staff") staffId = actor.staff_id;
+        else if (input.person) {
+          const p = pickStaff(await listActiveStaff(owner_user_id), input.person);
+          if (p.error) return p;
+          staffId = p.staff.staff_id;
+        }
+        const reminders = await listReminders(owner_user_id, { staffId });
+        return { reminders, count: reminders.length };
+      }
+
+      case "ops_cancel_reminder": {
+        return await cancelReminder(owner_user_id, input.reminder, {
+          onlyFor: actor.role === "staff" ? actor.staff_id : null,
+        });
       }
 
       default:

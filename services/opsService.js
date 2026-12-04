@@ -231,6 +231,13 @@ export async function removeStaffMember(staff_id, owner_user_id = null) {
     .eq("staff_id", staff_id)
     .is("used_at", null);
 
+  // Nothing more is sent to them (reminders, daily messages, follow-ups).
+  await supabase
+    .from("ops_reminders")
+    .update({ status: "cancelled", last_error: "person removed" })
+    .eq("staff_id", staff_id)
+    .eq("status", "pending");
+
   return staff;
 }
 

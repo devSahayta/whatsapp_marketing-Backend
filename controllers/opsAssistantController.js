@@ -17,6 +17,11 @@ import {
   clearSession,
 } from "../services/samvaadikWaService.js";
 import { runOpsAssistant } from "../services/opsAiService.js";
+import {
+  opsPayloadOf,
+  buttonLabelOf,
+  handleOpsButton,
+} from "../services/opsButtonService.js";
 import { isOpsEnabled } from "../services/opsSettingsService.js";
 import {
   getStaffById,
@@ -182,6 +187,31 @@ export async function handleTeamMemberMessage(link, from, message) {
     // Anything else: ask again, clearly.
     await sendAssistantWhatsAppText(from, consentMessage(staff.name, business));
     return;
+  }
+
+  // A tap on one of our template buttons (task list, reminder, check-in):
+  // a fixed reply from the database, no AI and no credits.
+  const payload = opsPayloadOf(message);
+  if (payload) {
+    const stored = await getSessionMessages(link.link_id);
+    if (message.id && stored.some((m) => m.wamid === message.id)) return;
+    const reply = await handleOpsButton({
+      role: staff.role === "manager" ? "manager" : "staff",
+      owner_user_id: link.user_id,
+      staff,
+      business,
+      payload,
+    });
+    if (reply) {
+      await sendAssistantWhatsAppText(from, reply);
+      const at = new Date().toISOString();
+      await saveSessionMessages(link.link_id, [
+        ...freshHistory(stored),
+        { role: "user", content: buttonLabelOf(message), wamid: message.id || null, at },
+        { role: "assistant", content: reply, at },
+      ]);
+      return;
+    }
   }
 
   // Active member: the Team assistant (AI) takes it from here.

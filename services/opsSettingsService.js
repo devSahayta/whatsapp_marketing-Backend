@@ -49,3 +49,76 @@ export async function setOpsEnabled(owner_user_id, enabled) {
   if (error) throw error;
   return !!enabled;
 }
+
+// ── Daily message schedule (Phase 3) ───────────────────────────────────────
+// When the team gets the morning task list and the evening check-in, and when
+// the owner gets the daily summary. Times are in the business's timezone
+// (India time by default). Each one can be switched off on its own.
+
+const SCHEDULE_FIELDS = [
+  "timezone",
+  "morning_time",
+  "evening_time",
+  "summary_time",
+  "morning_enabled",
+  "evening_enabled",
+  "summary_enabled",
+];
+const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)(:00)?$/;
+
+function shapeSchedule(row) {
+  const hhmm = (t, d) => String(t || d).slice(0, 5);
+  return {
+    timezone: row?.timezone || "Asia/Kolkata",
+    morning_time: hhmm(row?.morning_time, "09:30"),
+    evening_time: hhmm(row?.evening_time, "18:30"),
+    summary_time: hhmm(row?.summary_time, "20:00"),
+    morning_enabled: row?.morning_enabled !== false,
+    evening_enabled: row?.evening_enabled !== false,
+    summary_enabled: row?.summary_enabled !== false,
+  };
+}
+
+export async function getSchedule(owner_user_id) {
+  const { data, error } = await supabase
+    .from("ops_settings")
+    .select(SCHEDULE_FIELDS.join(", "))
+    .eq("owner_user_id", owner_user_id)
+    .maybeSingle();
+  if (error) throw error;
+  return shapeSchedule(data);
+}
+
+/**
+ * Saves only the fields given. Times are "HH:MM" (24-hour). Throws an error
+ * with status 400 for a bad value. The timezone is not changeable here (the
+ * Team assistant works in India time for now).
+ */
+export async function setSchedule(owner_user_id, input = {}) {
+  const patch = {};
+  for (const k of ["morning_time", "evening_time", "summary_time"]) {
+    if (input[k] === undefined) continue;
+    const v = String(input[k]).trim();
+    if (!TIME_RE.test(v)) {
+      const err = new Error("Please enter a valid time.");
+      err.status = 400;
+      err.code = "BAD_TIME";
+      throw err;
+    }
+    patch[k] = v.length === 5 ? `${v}:00` : v;
+  }
+  for (const k of ["morning_enabled", "evening_enabled", "summary_enabled"]) {
+    if (input[k] === undefined) continue;
+    patch[k] = input[k] === true;
+  }
+  if (!Object.keys(patch).length) return getSchedule(owner_user_id);
+  patch.updated_at = new Date().toISOString();
+  const { data, error } = await supabase
+    .from("ops_settings")
+    .update(patch)
+    .eq("owner_user_id", owner_user_id)
+    .select(SCHEDULE_FIELDS.join(", "))
+    .maybeSingle();
+  if (error) throw error;
+  return shapeSchedule(data);
+}

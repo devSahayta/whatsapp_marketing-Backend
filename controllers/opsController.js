@@ -9,6 +9,8 @@ import {
   isOpsEnabled,
   isOpsKilled,
   setOpsEnabled,
+  getSchedule,
+  setSchedule,
 } from "../services/opsSettingsService.js";
 import {
   listStaff,
@@ -143,5 +145,25 @@ export const deleteStaff = async (req, res) => {
     return res.json({ success: true });
   } catch (err) {
     return fail(res, err, "deleteStaff");
+  }
+};
+
+// Daily message schedule (morning list, evening check-in, owner summary)
+export const getScheduleSettings = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    return res.json({ success: true, schedule: await getSchedule(req.user.user_id) });
+  } catch (err) {
+    return fail(res, err, "getScheduleSettings");
+  }
+};
+
+export const updateScheduleSettings = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    const schedule = await setSchedule(req.user.user_id, req.body || {});
+    return res.json({ success: true, schedule });
+  } catch (err) {
+    return fail(res, err, "updateScheduleSettings");
   }
 };

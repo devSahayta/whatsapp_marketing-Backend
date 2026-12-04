@@ -739,7 +739,7 @@ export async function sendAssistantTextStrict(to, text) {
     return { ok: false, error: "assistant number not configured" };
   }
   try {
-    await axios.post(
+    const res = await axios.post(
       `${GRAPH_BASE}/${phoneNumberId}/messages`,
       { messaging_product: "whatsapp", to, type: "text", text: { body } },
       {
@@ -750,7 +750,7 @@ export async function sendAssistantTextStrict(to, text) {
         timeout: 15000,
       },
     );
-    return { ok: true };
+    return { ok: true, wamid: res.data?.messages?.[0]?.id || null };
   } catch (err) {
     const e = err.response?.data?.error;
     console.warn(
@@ -759,5 +759,97 @@ export async function sendAssistantTextStrict(to, text) {
       e?.message || err.message,
     );
     return { ok: false, error: e?.message || err.message, code: e?.code };
+  }
+}
+
+/**
+ * Sends an approved template from the ASSISTANT number (the only way to reach
+ * someone whose 24-hour window is closed). Template names are the Team
+ * (ops_*) templates created on the assistant's own WhatsApp account.
+ *
+ *   bodyParams     : strings for {{1}}, {{2}}, ... in order
+ *   buttonPayloads : one payload per quick-reply button, in button order
+ *                    (what we get back when the person taps it)
+ *
+ * Never throws. Returns { ok, wamid } or { ok:false, error, code }.
+ */
+export async function sendAssistantTemplate(
+  to,
+  name,
+  { bodyParams = [], buttonPayloads = [], language = "en" } = {},
+) {
+  const components = [];
+  if (bodyParams.length) {
+    components.push({
+      type: "body",
+      parameters: bodyParams.map((p) => ({ type: "text", text: String(p) })),
+    });
+  }
+  buttonPayloads.forEach((payload, index) => {
+    if (!payload) return;
+    components.push({
+      type: "button",
+      sub_type: "quick_reply",
+      index: String(index),
+      parameters: [{ type: "payload", payload: String(payload).slice(0, 256) }],
+    });
+  });
+
+  if (isDryRun()) {
+    const text = `[template ${name}] ${bodyParams.join(" | ")}`;
+    dryRunOutbox.push({ to, text, template: name, bodyParams, buttonPayloads });
+    console.log(`[DRY RUN] template to ${to}: ${text}\n`);
+    return { ok: true, wamid: null };
+  }
+  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
+  const token = process.env.ASSISTANT_WA_TOKEN;
+  if (!phoneNumberId || !token) {
+    return { ok: false, error: "assistant number not configured" };
+  }
+  try {
+    const res = await axios.post(
+      `${GRAPH_BASE}/${phoneNumberId}/messages`,
+      {
+        messaging_product: "whatsapp",
+        to,
+        type: "template",
+        template: { name, language: { code: language }, components },
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        timeout: 15000,
+      },
+    );
+    return { ok: true, wamid: res.data?.messages?.[0]?.id || null };
+  } catch (err) {
+    const e = err.response?.data?.error;
+    console.warn(
+      `[SamvaadikWA] template ${name} send failed:`,
+      e?.code,
+      e?.message || err.message,
+      e?.error_data?.details || "",
+    );
+    return { ok: false, error: e?.message || err.message, code: e?.code };
+  }
+}
+
+/**
+ * Remembers that this number just wrote to us. WhatsApp allows free-text
+ * messages only within 24 hours of the person's last message, so this is what
+ * decides between a normal message and a template later. Never throws.
+ */
+export async function touchLastInbound(wa_id) {
+  if (!wa_id) return;
+  try {
+    await supabase
+      .from("samvaadik_wa_links")
+      .update({ last_inbound_at: new Date().toISOString() })
+      .eq("wa_id", wa_id)
+      .eq("status", "active");
+  } catch (err) {
+    console.warn("[SamvaadikWA] touchLastInbound failed:", err.message);
   }
 }
