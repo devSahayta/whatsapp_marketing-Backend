@@ -104,6 +104,17 @@ export function teamInviteProblem(error) {
  * Any message from someone whose WhatsApp link is a team link. Never throws
  * to the caller for normal problems; the caller also has a last-resort guard.
  */
+const IDLE_RESET_MS = 6 * 60 * 60 * 1000; // a quiet chat starts fresh after 6 hours
+const MODEL_HISTORY = 10; // lines the model gets (the stored chat can be longer)
+
+function freshHistory(stored) {
+  const list = Array.isArray(stored) ? stored : [];
+  const lastAt = [...list].reverse().find((m) => m?.at)?.at;
+  if (lastAt && Date.now() - new Date(lastAt).getTime() > IDLE_RESET_MS)
+    return [];
+  return list.slice(-MODEL_HISTORY);
+}
+
 export async function handleTeamMemberMessage(link, from, message) {
   await markReadWithTyping(message.id);
 
@@ -187,13 +198,23 @@ export async function handleTeamMemberMessage(link, from, message) {
     return;
   }
 
-  const history = await getSessionMessages(link.link_id);
+  const stored = await getSessionMessages(link.link_id);
   // Meta can deliver the same message twice; never run (or charge) it twice.
-  if (message.id && history.some((m) => m.wamid === message.id)) return;
+  if (message.id && stored.some((m) => m.wamid === message.id)) return;
+
+  // A chat that has been quiet for hours starts fresh (old lines only cause
+  // confusion; LIVE DATA gives the assistant what it needs). Within a chat,
+  // only the most recent lines go to the model.
+  const history = freshHistory(stored);
 
   const withUser = [
     ...history,
-    { role: "user", content: text, wamid: message.id || null },
+    {
+      role: "user",
+      content: text,
+      wamid: message.id || null,
+      at: new Date().toISOString(),
+    },
   ];
   await saveSessionMessages(link.link_id, withUser);
 
@@ -217,7 +238,11 @@ export async function handleTeamMemberMessage(link, from, message) {
       : "";
     await saveSessionMessages(link.link_id, [
       ...withUser,
-      { role: "assistant", content: result.text + record },
+      {
+        role: "assistant",
+        content: result.text + record,
+        at: new Date().toISOString(),
+      },
     ]);
   }
 }

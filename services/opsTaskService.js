@@ -9,6 +9,8 @@ import { supabase } from "../config/supabase.js";
 import {
   sendAssistantTextStrict,
   normalizeWaId,
+  getSessionMessages,
+  saveSessionMessages,
 } from "./samvaadikWaService.js";
 
 export const TASK_STATUSES = ["open", "in_progress", "done", "cancelled"];
@@ -42,6 +44,44 @@ export function formatIst(iso) {
     minute: "2-digit",
     hour12: true,
   }).format(d);
+}
+
+const istDayKey = (d) =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(d);
+const istClock = (d) =>
+  new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  })
+    .format(d)
+    .replace(/[\u202f\u00a0]/g, " ")
+    .toLowerCase();
+
+/**
+ * A due time the way a person says it: "today 4:00 pm", "tomorrow 6:00 pm",
+ * "5 Dec, 6:00 pm", or "overdue (was today, 4:00 pm)". IST.
+ */
+export function dueLabel(iso, now = new Date()) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const clock = istClock(d);
+  const day = istDayKey(d);
+  const today = istDayKey(now);
+  const tomorrow = istDayKey(new Date(now.getTime() + 24 * 60 * 60 * 1000));
+  const dm = new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "numeric",
+    month: "short",
+  }).format(d);
+  if (d.getTime() < now.getTime()) {
+    return `overdue (was ${day === today ? "today" : dm}, ${clock})`;
+  }
+  if (day === today) return `today ${clock}`;
+  if (day === tomorrow) return `tomorrow ${clock}`;
+  return `${dm}, ${clock}`;
 }
 
 /** Accepts an ISO time (with offset) or a plain date (treated as 6 pm IST). */
@@ -118,7 +158,7 @@ function shapeTask(t, names) {
     status: t.status,
     priority: t.priority,
     assigned_to: names.get(t.assigned_to) || "someone",
-    due: formatIst(t.due_at) || undefined,
+    due: dueLabel(t.due_at) || undefined,
   };
 }
 
@@ -333,7 +373,33 @@ export async function listUpdates(
 export async function notifyStaffMember(staff, text) {
   const to = normalizeWaId(staff?.phone);
   if (!to) return { ok: false, error: "no phone number" };
-  return sendAssistantTextStrict(to, text);
+  const r = await sendAssistantTextStrict(to, text);
+  if (r?.ok) await rememberInChat(to, text);
+  return r;
+}
+
+/**
+ * A message we send on our own (new task, "X finished a task") is part of the
+ * conversation. Without saving it, the assistant has no idea it was sent and
+ * gets confused when the person replies to it.
+ */
+export async function rememberInChat(wa_id, text) {
+  try {
+    const { data: link } = await supabase
+      .from("samvaadik_wa_links")
+      .select("link_id")
+      .eq("wa_id", wa_id)
+      .eq("status", "active")
+      .maybeSingle();
+    if (!link) return;
+    const history = await getSessionMessages(link.link_id);
+    await saveSessionMessages(link.link_id, [
+      ...history,
+      { role: "assistant", content: text, at: new Date().toISOString() },
+    ]);
+  } catch (err) {
+    console.error("[OpsTasks] rememberInChat failed:", err);
+  }
 }
 
 export async function waIdsForOwner(owner_user_id) {
@@ -365,6 +431,7 @@ export async function notifyTaskCreator(owner_user_id, rawTask, text) {
     let ok = false;
     for (const id of ids) {
       const r = await sendAssistantTextStrict(id, text);
+      if (r.ok) await rememberInChat(id, text);
       ok = ok || r.ok;
     }
     return { ok };

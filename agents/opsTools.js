@@ -25,6 +25,7 @@ import {
   notifyStaffMember,
   notifyTaskCreator,
   formatIst,
+  dueLabel,
 } from "../services/opsTaskService.js";
 
 const TASK_REF = {
@@ -269,7 +270,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
           const n = await notifyTaskCreator(
             owner_user_id,
             raw,
-            `${actor.name || "A team member"} marked this task done: ${raw.title}`,
+            `${actor.name || "A team member"} finished: *${raw.title}*`,
           );
           creator_notified = !!n.ok;
         }
@@ -308,9 +309,9 @@ export async function executeOpsTool(name, input = {}, ctx) {
         const n = await notifyStaffMember(
           p.staff,
           `New task from ${actor.name || "your manager"}:\n*${raw.title}*` +
-            (raw.due_at ? `\nDue: ${formatIst(raw.due_at)}` : "") +
+            (raw.due_at ? `\nDue: ${dueLabel(raw.due_at)}` : "") +
             (raw.details ? `\n${raw.details}` : "") +
-            `\n\nReply "done" when it's finished, or tell me how it's going.`,
+            `\n\nReply *done* when it's finished, or tell me how it's going.`,
         );
         return {
           assigned: true,
