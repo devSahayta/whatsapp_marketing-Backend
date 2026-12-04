@@ -182,6 +182,9 @@ export async function runOpsAssistant({
     last.content = last.content.slice(0, MAX_INPUT_CHARS);
 
   let totalCharged = 0;
+  let totalRupees = 0;
+  let steps = 0;
+  let lastBalance = balance;
   let depleted = false;
   const usedTools = [];
   const actions = []; // what really changed this turn (from tool results)
@@ -208,6 +211,10 @@ export async function runOpsAssistant({
         tools: stepTools,
       });
       totalCharged += step.charged;
+      totalRupees += step.realRupees || 0;
+      steps += 1;
+      if (step.balance !== null && step.balance !== undefined)
+        lastBalance = step.balance;
 
       if (response.stop_reason !== "tool_use") {
         text = (
@@ -278,6 +285,10 @@ export async function runOpsAssistant({
     }
   } catch (err) {
     console.error("[OpsAI] model call failed:", err);
+    console.log(
+      `[OpsAI][billing] owner=${owner_user_id} turn=${turnId} SUMMARY (model call failed) ` +
+        `aiSteps=${steps} creditsCharged=${totalCharged} balance=${lastBalance}`,
+    );
     // Steps that already ran were charged as they happened.
     return {
       text: "Sorry, something went wrong on my side. Please try again in a moment.",
@@ -286,6 +297,12 @@ export async function runOpsAssistant({
       actions,
     };
   }
+
+  console.log(
+    `[OpsAI][billing] owner=${owner_user_id} turn=${turnId} SUMMARY ${actor.role}=${actor.name} ` +
+      `aiSteps=${steps} realCost=\u20B9${totalRupees.toFixed(4)} creditsCharged=${totalCharged} ` +
+      `balance=${lastBalance} tools=${usedTools.join(",") || "-"}${depleted ? " DEPLETED" : ""}`,
+  );
 
   if (depleted && !text) {
     return {
