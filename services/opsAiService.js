@@ -6,17 +6,14 @@
 // templates or contacts, and the business, person and role come from the
 // server (never from the AI or from the message).
 //
-// One charge per message goes to the OWNER's credits (opsBillingService).
+// Every AI step is charged to the OWNER's credits, using the same rule as the
+// Samvaadik AI Assistant (opsBillingService).
 
 import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "crypto";
 import { ANTHROPIC_API_KEY } from "../config/anthropic.js";
 import { opsToolsFor, executeOpsTool } from "../agents/opsTools.js";
-import {
-  chargeOpsMessage,
-  getOpsBalance,
-  OPS_MIN_CREDITS,
-} from "./opsBillingService.js";
+import { chargeOpsStep, getOpsBalance } from "./opsBillingService.js";
 
 const MODEL = "claude-haiku-5-5";
 const MAX_ITERATIONS = 6;
@@ -117,7 +114,8 @@ export async function runOpsAssistant({
   history,
 }) {
   const balance = await getOpsBalance(owner_user_id);
-  if (balance < OPS_MIN_CREDITS) {
+  if (balance < 1) {
+    // a step costs at least 1 credit
     return {
       paused: true,
       charged: 0,
@@ -138,12 +136,8 @@ export async function runOpsAssistant({
   if (last && last.role === "user")
     last.content = last.content.slice(0, MAX_INPUT_CHARS);
 
-  const usage = {
-    input_tokens: 0,
-    output_tokens: 0,
-    cache_creation_input_tokens: 0,
-    cache_read_input_tokens: 0,
-  };
+  let totalCharged = 0;
+  let depleted = false;
   const usedTools = [];
   const actions = []; // what really changed this turn (from tool results)
   let retriedClaim = false;
@@ -158,12 +152,17 @@ export async function runOpsAssistant({
         tools,
         messages,
       });
-      usage.input_tokens += response.usage?.input_tokens || 0;
-      usage.output_tokens += response.usage?.output_tokens || 0;
-      usage.cache_creation_input_tokens +=
-        response.usage?.cache_creation_input_tokens || 0;
-      usage.cache_read_input_tokens +=
-        response.usage?.cache_read_input_tokens || 0;
+      // Charge THIS step now (like the main assistant does), so the owner is
+      // billed for exactly the AI calls that really ran.
+      const stepTools = (response.content || [])
+        .filter((b) => b.type === "tool_use")
+        .map((b) => b.name);
+      const step = await chargeOpsStep(owner_user_id, response.usage, {
+        turnId,
+        step: i + 1,
+        tools: stepTools,
+      });
+      totalCharged += step.charged;
 
       if (response.stop_reason !== "tool_use") {
         text = (
@@ -189,6 +188,13 @@ export async function runOpsAssistant({
           });
           continue;
         }
+        break;
+      }
+
+      // If that step used up the last credits, stop BEFORE running the tools
+      // (same as the main assistant).
+      if (step.depleted || (step.balance !== null && step.balance <= 0)) {
+        depleted = true;
         break;
       }
 
@@ -227,32 +233,29 @@ export async function runOpsAssistant({
     }
   } catch (err) {
     console.error("[OpsAI] model call failed:", err);
-    // Charge only if some model work already happened.
-    const spent = usage.input_tokens + usage.output_tokens > 0;
-    const c = spent
-      ? await chargeOpsMessage(owner_user_id, usage, {
-          turnId,
-          tools: usedTools,
-        })
-      : { charged: 0 };
+    // Steps that already ran were charged as they happened.
     return {
       text: "Sorry, something went wrong on my side. Please try again in a moment.",
-      charged: c.charged,
+      charged: totalCharged,
       failed: true,
       actions,
     };
   }
 
-  const charge = await chargeOpsMessage(owner_user_id, usage, {
-    turnId,
-    tools: [...new Set(usedTools)],
-  });
+  if (depleted && !text) {
+    return {
+      paused: true,
+      charged: totalCharged,
+      actions,
+      text: `The team assistant is paused right now. Please ask ${businessName} to top up Samvaadik credits.`,
+    };
+  }
 
   return {
     text:
       text.replace(/\*\*([^*\n]+)\*\*/g, "*$1*") ||
       "Sorry, I couldn't finish that. Could you say it again in a simpler way?",
-    charged: charge.charged,
+    charged: totalCharged,
     actions,
   };
 }

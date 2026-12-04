@@ -1,10 +1,13 @@
 // services/opsBillingService.js
 //
-// Credit charging for the Team assistant. The business owner pays: every AI
-// message a team member (or manager) sends costs the OWNER's credits, one
-// charge per message (not per internal step), in quarter-credit steps with a
-// 0.25 minimum. Each charge is written to credit_transactions with
-// type "deduction", so it shows in the same AI Usage list as everything else.
+// Credit charging for the Team assistant. It follows EXACTLY the same rule as
+// the Samvaadik AI Assistant:
+//   * the OWNER pays (every AI step a team member's or manager's message
+//     needs is charged to the owner's credits),
+//   * each AI step costs: real cost x 2 (USAGE_MARKUP_MULTIPLIER), rounded UP
+//     to a whole credit, minimum 1 credit  (realRupeesToCredits),
+//   * one row per step is written to credit_transactions as a "deduction", so
+//     it shows in the same AI Usage list (steps of one message are grouped).
 //
 // Uses the atomic database function deduct_credits_atomic, so two messages
 // arriving at the same moment can never spend the same credits twice.
@@ -12,18 +15,14 @@
 import { supabase } from "../config/supabase.js";
 import {
   usageToRealRupees,
-  USAGE_MARKUP_MULTIPLIER,
+  realRupeesToCredits,
 } from "../config/creditConfig.js";
 import { maybeAutoReloadCredits } from "./autoPayService.js";
 
-export const OPS_MIN_CREDITS = 0.25;
-const STEP = 0.25;
-
-/** Credits for one message: real cost x markup, rounded UP to 0.25, min 0.25. */
-export function opsCreditsForUsage(usage) {
+/** Whole credits for one AI step (same helper the main assistant uses). */
+export function opsCreditsForStep(usage) {
   const rupees = usageToRealRupees(usage);
-  const raw = rupees * USAGE_MARKUP_MULTIPLIER;
-  return Math.max(OPS_MIN_CREDITS, Math.ceil(raw / STEP) * STEP);
+  return rupees > 0 ? realRupeesToCredits(rupees) : 0;
 }
 
 export async function getOpsBalance(owner_user_id) {
@@ -37,40 +36,36 @@ export async function getOpsBalance(owner_user_id) {
 }
 
 /**
- * Charges one message. Never throws: a billing problem must not break the
+ * Charges ONE AI step. Never throws: a billing problem must not break the
  * reply the person is waiting for (it is logged loudly instead).
- * Returns { charged, balance }.
+ * Returns { charged, balance, depleted }.
+ *   depleted = the owner did not have enough credits for this step.
  */
-export async function chargeOpsMessage(
+export async function chargeOpsStep(
   owner_user_id,
   usage,
-  { turnId, tools = [] } = {},
+  { turnId, step = 1, tools = [] } = {},
 ) {
-  const wanted = opsCreditsForUsage(usage);
+  const amount = opsCreditsForStep(usage);
+  if (amount === 0) return { charged: 0, balance: null, depleted: false };
   try {
-    let amount = wanted;
-    let { data: balance, error } = await supabase.rpc("deduct_credits_atomic", {
-      p_user_id: owner_user_id,
-      p_amount: amount,
-    });
-    if (error) throw error;
-
-    if (balance === null || balance === undefined) {
-      // Not enough for the full charge: take whatever is left (if anything).
-      const left = await getOpsBalance(owner_user_id);
-      if (left <= 0) return { charged: 0, balance: left };
-      amount = Math.floor(left / STEP) * STEP || left;
-      const retry = await supabase.rpc("deduct_credits_atomic", {
+    const { data: balance, error } = await supabase.rpc(
+      "deduct_credits_atomic",
+      {
         p_user_id: owner_user_id,
         p_amount: amount,
-      });
-      if (retry.error || retry.data === null || retry.data === undefined) {
-        return { charged: 0, balance: left };
-      }
-      balance = retry.data;
+      },
+    );
+    if (error) throw error;
+    if (balance === null || balance === undefined) {
+      // Not enough for this step: nothing is deducted (same as the main assistant).
+      return {
+        charged: 0,
+        balance: await getOpsBalance(owner_user_id),
+        depleted: true,
+      };
     }
 
-    const toolTag = (tools || []).join(",");
     const { error: ledgerErr } = await supabase
       .from("credit_transactions")
       .insert({
@@ -79,7 +74,7 @@ export async function chargeOpsMessage(
         status: "completed",
         credits: -amount,
         balance_after: Number(balance),
-        description: `Team assistant usage [[t=${turnId || "ops"};s=1;tools=${toolTag}]]`,
+        description: `Team assistant usage [[t=${turnId || "ops"};s=${step};tools=${(tools || []).join(",")}]]`,
       });
     if (ledgerErr) {
       console.error(
@@ -93,9 +88,9 @@ export async function chargeOpsMessage(
       maybeAutoReloadCredits(owner_user_id, Number(balance)),
     ).catch(() => {});
 
-    return { charged: amount, balance: Number(balance) };
+    return { charged: amount, balance: Number(balance), depleted: false };
   } catch (err) {
     console.error("[OpsBilling] charge failed (NOT charged):", err);
-    return { charged: 0, balance: null };
+    return { charged: 0, balance: null, depleted: false };
   }
 }
