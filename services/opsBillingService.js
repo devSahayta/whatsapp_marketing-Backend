@@ -16,6 +16,7 @@ import { supabase } from "../config/supabase.js";
 import {
   usageToRealRupees,
   realRupeesToCredits,
+  USAGE_MARKUP_MULTIPLIER,
 } from "../config/creditConfig.js";
 import { maybeAutoReloadCredits } from "./autoPayService.js";
 
@@ -46,8 +47,18 @@ export async function chargeOpsStep(
   usage,
   { turnId, step = 1, tools = [] } = {},
 ) {
-  const amount = opsCreditsForStep(usage);
-  if (amount === 0) return { charged: 0, balance: null, depleted: false };
+  const realRupees = usageToRealRupees(usage);
+  const amount = realRupees > 0 ? realRupeesToCredits(realRupees) : 0;
+  const tag = `[OpsAI][billing] owner=${owner_user_id} turn=${turnId || "ops"} step=${step}`;
+  // Same log shape as the Samvaadik AI Assistant, so the two can be compared in the Vercel logs.
+  console.log(
+    `${tag} tokens(in=${usage?.input_tokens || 0}, out=${usage?.output_tokens || 0}, ` +
+      `cacheWrite=${usage?.cache_creation_input_tokens || 0}, cacheRead=${usage?.cache_read_input_tokens || 0}) ` +
+      `realCost=\u20B9${realRupees.toFixed(4)} x${USAGE_MARKUP_MULTIPLIER}=\u20B9${(realRupees * USAGE_MARKUP_MULTIPLIER).toFixed(4)} ` +
+      `creditsCharged=${amount} tools=${(tools || []).join(",") || "-"}`,
+  );
+  if (amount === 0)
+    return { charged: 0, balance: null, depleted: false, realRupees };
   try {
     const { data: balance, error } = await supabase.rpc(
       "deduct_credits_atomic",
@@ -59,10 +70,14 @@ export async function chargeOpsStep(
     if (error) throw error;
     if (balance === null || balance === undefined) {
       // Not enough for this step: nothing is deducted (same as the main assistant).
+      console.warn(
+        `${tag} insufficient credits for this step (needed ${amount}) - nothing deducted, treating as depleted.`,
+      );
       return {
         charged: 0,
         balance: await getOpsBalance(owner_user_id),
         depleted: true,
+        realRupees,
       };
     }
 
@@ -88,9 +103,15 @@ export async function chargeOpsStep(
       maybeAutoReloadCredits(owner_user_id, Number(balance)),
     ).catch(() => {});
 
-    return { charged: amount, balance: Number(balance), depleted: false };
+    console.log(`${tag} balance -> ${Number(balance)} (deducted ${amount})`);
+    return {
+      charged: amount,
+      balance: Number(balance),
+      depleted: false,
+      realRupees,
+    };
   } catch (err) {
-    console.error("[OpsBilling] charge failed (NOT charged):", err);
-    return { charged: 0, balance: null, depleted: false };
+    console.error(`${tag} charge failed (NOT charged):`, err);
+    return { charged: 0, balance: null, depleted: false, realRupees };
   }
 }
