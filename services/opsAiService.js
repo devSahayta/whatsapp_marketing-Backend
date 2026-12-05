@@ -21,6 +21,11 @@ import {
 import { buildSnapshot } from "./opsSnapshotService.js";
 
 const MODEL = "claude-haiku-5-5";
+// Haiku 5.5 thinks before it answers (a hidden "thinking" block, billed as
+// output). That alone can take ~500+ tokens, so a small limit cut the reply
+// off mid tool call and the person got "say it again in a simpler way".
+// Only the tokens actually produced are billed, so this is room, not cost.
+const MAX_OUTPUT_TOKENS = 4096;
 const MAX_ITERATIONS = 6;
 const MAX_INPUT_CHARS = 1000;
 const CHANGING_TOOLS = new Set([
@@ -79,7 +84,11 @@ ${
   manager
     ? `- Give tasks to team members, show who is working on what, and read the team's work updates.
 - Also handle ${first}'s own tasks and updates, like any team member.
-- Set reminders for ${first} or for any team member, list them and cancel them. If ${first} wants to be told when someone has not finished a task (e.g. "tell me if Ravi hasn't done it by 6"), set the reminder on that task with follow_up_after_minutes.`
+- Set reminders for ${first} or for any team member, list them and cancel them. If ${first} wants to be told when someone has not finished something (e.g. "remind Ravi at 5 to send the report, tell me if he hasn't done it by 5:30"), the reminder must be on an OPEN task of that person:
+  1. If LIVE DATA shows a matching open task for them, use it.
+  2. If not (none, or only a finished one), first give the task with ops_assign_task, due at the "tell me by" time.
+  3. Then call ops_set_reminder with person, the reminder time, the task, and follow_up_after_minutes = minutes from the reminder time to the "tell me by" time (5:00 -> 5:30 = 30).
+  Confirm both in one or two lines.`
     : `- Show ${first}'s tasks.
 - Save the work updates and blockers ${first} reports.
 - Mark their tasks in progress or done.
@@ -251,7 +260,7 @@ export async function runOpsAssistant({
     for (let i = 0; i < MAX_ITERATIONS; i++) {
       const response = await getClient().messages.create({
         model: MODEL,
-        max_tokens: 600,
+        max_tokens: MAX_OUTPUT_TOKENS,
         system,
         tools,
         messages,
@@ -272,6 +281,11 @@ export async function runOpsAssistant({
       if (step.balance !== null && step.balance !== undefined)
         lastBalance = step.balance;
 
+      if (response.stop_reason === "max_tokens") {
+        console.warn(
+          `[OpsAI] turn=${turnId} step=${i + 1} reply cut off at max_tokens (out=${response.usage?.output_tokens})`,
+        );
+      }
       if (response.stop_reason !== "tool_use") {
         text = (
           response.content.find((b) => b.type === "text")?.text || ""
