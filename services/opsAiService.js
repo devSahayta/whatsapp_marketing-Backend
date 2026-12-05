@@ -13,7 +13,11 @@ import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "crypto";
 import { ANTHROPIC_API_KEY } from "../config/anthropic.js";
 import { opsToolsFor, executeOpsTool } from "../agents/opsTools.js";
-import { chargeOpsStep, getOpsBalance } from "./opsBillingService.js";
+import {
+  chargeOpsStep,
+  chargeOpsVoice,
+  getOpsBalance,
+} from "./opsBillingService.js";
 import { buildSnapshot } from "./opsSnapshotService.js";
 
 const MODEL = "claude-haiku-5-5";
@@ -60,7 +64,12 @@ function timeContext() {
   return `CURRENT TIME: ${ist} IST (Asia/Kolkata, UTC+05:30). Times people mention are IST. When you give a deadline to a tool, write it as ISO 8601 with +05:30.`;
 }
 
-export function buildOpsSystemPrompt({ businessName, actor, snapshot = "" }) {
+export function buildOpsSystemPrompt({
+  businessName,
+  actor,
+  snapshot = "",
+  viaVoice = false,
+}) {
   const manager = actor.role === "manager";
   const first = String(actor.name || "").split(" ")[0] || actor.name;
   return `You are the work assistant for ${businessName}. You are chatting on WhatsApp with ${actor.name} (${manager ? "a manager" : "a team member"}). Sound like a sharp, friendly colleague: calm, brief and clear. Never sound like a form or a robot.
@@ -122,7 +131,14 @@ You: 3 open tasks:\n1. Ravi - *Send the stock list* - due today 4:00 pm\n2. Meen
     : ""
 }
 
-STRICT LIMITS
+${
+  viaVoice
+    ? `VOICE NOTE
+This message was a voice note that was turned into text automatically, so names, numbers and times can be misheard. The person is already shown "Heard: ..." with the text, so never repeat the transcript. If a tool result says confirmation_required, say in one line exactly what you understood (who, what, when) and ask them to reply *yes* to confirm. Do not say anything was assigned or set until a tool result says so.
+
+`
+    : ""
+}STRICT LIMITS
 - You only handle tasks and work updates for ${businessName}. For anything else (general questions, writing, advice, news, marketing, campaigns, customers, money), say kindly in one sentence that here you can only help with tasks and daily work updates.
 - Never claim to have saved, logged, assigned or marked something unless you called the tool in THIS reply and it succeeded. If you did not call a tool, do not say you did. Only say someone "has been told" or "notified" when the tool result says so (creator_notified or assignee_notified is true). You cannot send messages yourself; a reminder (ops_set_reminder) is the only way to get something sent later.
 - Never repeat an action that already happened. Lines in the chat that start with "[system record:" are the system's note of what really happened earlier. Use them to know what already happened, and never write or mention such a line yourself.
@@ -166,6 +182,7 @@ export async function runOpsAssistant({
   actor,
   businessName,
   history,
+  voice = null, // { seconds, realRupees, provider, confirms } when the message was a voice note
 }) {
   const balance = await getOpsBalance(owner_user_id);
   if (balance < 1) {
@@ -180,8 +197,15 @@ export async function runOpsAssistant({
   const turnId = randomUUID().slice(0, 8);
   const tools = opsToolsFor(actor.role);
   const snapshot = await buildSnapshot({ owner_user_id, actor });
-  const system = buildOpsSystemPrompt({ businessName, actor, snapshot });
-  const ctx = { owner_user_id, actor };
+  const system = buildOpsSystemPrompt({
+    businessName,
+    actor,
+    snapshot,
+    viaVoice: !!voice,
+  });
+  // A voice request that messages someone needs a "yes" first, unless this
+  // voice note IS the "yes".
+  const ctx = { owner_user_id, actor, viaVoice: !!voice && !voice.confirms };
 
   const messages = toModelMessages(history).map((m) => ({
     ...m,
@@ -200,6 +224,28 @@ export async function runOpsAssistant({
   const actions = []; // what really changed this turn (from tool results)
   let retriedClaim = false;
   let text = "";
+
+  // The speech-to-text for a voice note is charged first, as step 0 of this turn.
+  if (voice) {
+    const vc = await chargeOpsVoice(owner_user_id, {
+      realRupees: voice.realRupees,
+      seconds: voice.seconds,
+      provider: voice.provider,
+      turnId,
+    });
+    totalCharged += vc.charged;
+    totalRupees += voice.realRupees || 0;
+    if (vc.balance !== null && vc.balance !== undefined)
+      lastBalance = vc.balance;
+    if (vc.depleted) {
+      return {
+        paused: true,
+        charged: totalCharged,
+        actions: [],
+        text: `The team assistant is paused right now. Please ask ${businessName} to top up Samvaadik credits.`,
+      };
+    }
+  }
 
   try {
     for (let i = 0; i < MAX_ITERATIONS; i++) {
@@ -266,7 +312,12 @@ export async function runOpsAssistant({
         if (block.type !== "tool_use") continue;
         usedTools.push(block.name);
         const result = await executeOpsTool(block.name, block.input, ctx);
-        if (CHANGING_TOOLS.has(block.name) && !result?.error) {
+        // A "please confirm" answer changed nothing, so nothing is recorded.
+        if (
+          CHANGING_TOOLS.has(block.name) &&
+          !result?.error &&
+          !result?.confirmation_required
+        ) {
           if (block.name === "ops_log_update") {
             actions.push(
               result.already_saved

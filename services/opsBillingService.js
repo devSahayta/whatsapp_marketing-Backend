@@ -37,28 +37,17 @@ export async function getOpsBalance(owner_user_id) {
 }
 
 /**
- * Charges ONE AI step. Never throws: a billing problem must not break the
- * reply the person is waiting for (it is logged loudly instead).
- * Returns { charged, balance, depleted }.
- *   depleted = the owner did not have enough credits for this step.
+ * Deducts `amount` whole credits from the owner (atomic) and writes one ledger
+ * row. Never throws: a billing problem must not break the reply the person is
+ * waiting for (it is logged loudly instead).
+ * Returns { charged, balance, depleted, realRupees }.
+ *   depleted = the owner did not have enough credits for this charge.
  */
-export async function chargeOpsStep(
+async function deductAndLog(
   owner_user_id,
-  usage,
-  { turnId, step = 1, tools = [] } = {},
+  amount,
+  { turnId, step, tools, tag, realRupees },
 ) {
-  const realRupees = usageToRealRupees(usage);
-  const amount = realRupees > 0 ? realRupeesToCredits(realRupees) : 0;
-  const tag = `[OpsAI][billing] owner=${owner_user_id} turn=${turnId || "ops"} step=${step}`;
-  // Same log shape as the Samvaadik AI Assistant, so the two can be compared in the Vercel logs.
-  console.log(
-    `${tag} tokens(in=${usage?.input_tokens || 0}, out=${usage?.output_tokens || 0}, ` +
-      `cacheWrite=${usage?.cache_creation_input_tokens || 0}, cacheRead=${usage?.cache_read_input_tokens || 0}) ` +
-      `realCost=\u20B9${realRupees.toFixed(4)} x${USAGE_MARKUP_MULTIPLIER}=\u20B9${(realRupees * USAGE_MARKUP_MULTIPLIER).toFixed(4)} ` +
-      `creditsCharged=${amount} tools=${(tools || []).join(",") || "-"}`,
-  );
-  if (amount === 0)
-    return { charged: 0, balance: null, depleted: false, realRupees };
   try {
     const { data: balance, error } = await supabase.rpc(
       "deduct_credits_atomic",
@@ -69,7 +58,7 @@ export async function chargeOpsStep(
     );
     if (error) throw error;
     if (balance === null || balance === undefined) {
-      // Not enough for this step: nothing is deducted (same as the main assistant).
+      // Not enough for this charge: nothing is deducted (same as the main assistant).
       console.warn(
         `${tag} insufficient credits for this step (needed ${amount}) - nothing deducted, treating as depleted.`,
       );
@@ -114,4 +103,57 @@ export async function chargeOpsStep(
     console.error(`${tag} charge failed (NOT charged):`, err);
     return { charged: 0, balance: null, depleted: false, realRupees };
   }
+}
+
+/** Charges ONE AI step. Returns { charged, balance, depleted, realRupees }. */
+export async function chargeOpsStep(
+  owner_user_id,
+  usage,
+  { turnId, step = 1, tools = [] } = {},
+) {
+  const realRupees = usageToRealRupees(usage);
+  const amount = realRupees > 0 ? realRupeesToCredits(realRupees) : 0;
+  const tag = `[OpsAI][billing] owner=${owner_user_id} turn=${turnId || "ops"} step=${step}`;
+  // Same log shape as the Samvaadik AI Assistant, so the two can be compared in the Vercel logs.
+  console.log(
+    `${tag} tokens(in=${usage?.input_tokens || 0}, out=${usage?.output_tokens || 0}, ` +
+      `cacheWrite=${usage?.cache_creation_input_tokens || 0}, cacheRead=${usage?.cache_read_input_tokens || 0}) ` +
+      `realCost=\u20B9${realRupees.toFixed(4)} x${USAGE_MARKUP_MULTIPLIER}=\u20B9${(realRupees * USAGE_MARKUP_MULTIPLIER).toFixed(4)} ` +
+      `creditsCharged=${amount} tools=${(tools || []).join(",") || "-"}`,
+  );
+  if (amount === 0)
+    return { charged: 0, balance: null, depleted: false, realRupees };
+  return deductAndLog(owner_user_id, amount, {
+    turnId,
+    step,
+    tools,
+    tag,
+    realRupees,
+  });
+}
+
+/**
+ * Charges the speech-to-text cost of ONE voice note. Same rule as an AI step:
+ * real cost x 2, rounded UP to a whole credit, minimum 1. It is step 0 of the
+ * turn, so the AI Usage list groups it with the AI steps of the same message.
+ */
+export async function chargeOpsVoice(
+  owner_user_id,
+  { realRupees, seconds = 0, provider = "", turnId } = {},
+) {
+  const amount = realRupees > 0 ? realRupeesToCredits(realRupees) : 1;
+  const tag = `[OpsAI][billing] owner=${owner_user_id} turn=${turnId || "ops"} step=0`;
+  const real = Number(realRupees || 0);
+  console.log(
+    `${tag} voice provider=${provider} seconds=${Number(seconds).toFixed(1)} ` +
+      `realCost=\u20B9${real.toFixed(4)} x${USAGE_MARKUP_MULTIPLIER}=\u20B9${(real * USAGE_MARKUP_MULTIPLIER).toFixed(4)} ` +
+      `creditsCharged=${amount} tools=voice_note`,
+  );
+  return deductAndLog(owner_user_id, amount, {
+    turnId,
+    step: 0,
+    tools: ["voice_note"],
+    tag,
+    realRupees: real,
+  });
 }
