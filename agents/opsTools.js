@@ -38,6 +38,7 @@ import {
 } from "../services/opsReminderService.js";
 import { getStaffById } from "../services/opsService.js";
 import { firstName, OPS_PAYLOAD } from "../services/opsNotifyService.js";
+import * as taskService from "../services/opsTaskService.js";
 
 const TASK_REF = {
   type: "string",
@@ -242,7 +243,12 @@ const REMINDER_TOOLS = [
 ];
 
 const BY_ROLE = {
-  staff: ["ops_my_tasks", "ops_log_update", "ops_update_task", ...REMINDER_TOOLS],
+  staff: [
+    "ops_my_tasks",
+    "ops_log_update",
+    "ops_update_task",
+    ...REMINDER_TOOLS,
+  ],
   manager: [
     "ops_my_tasks",
     "ops_log_update",
@@ -273,6 +279,20 @@ export function opsToolsFor(role) {
 
 const isPrivileged = (role) => role === "manager" || role === "owner";
 
+/** A deadline / reminder time the way a person says it, for "please confirm" answers. */
+function whenLabel(value) {
+  if (!value) return "no deadline";
+  try {
+    const iso = taskService.parseDue
+      ? taskService.parseDue(value)
+      : new Date(value).toISOString();
+    return (iso && dueLabel(iso)) || String(value);
+  } catch (err) {
+    if (err instanceof OpsInputError) throw err; // e.g. a time in the past
+    return String(value);
+  }
+}
+
 function pickStaff(list, query) {
   const m = matchStaffByName(list, query);
   if (m.staff) return { staff: m.staff };
@@ -289,7 +309,9 @@ function pickStaff(list, query) {
 }
 
 /**
- * ctx = { owner_user_id, actor: { staff_id|null, role, name } }
+ * ctx = { owner_user_id, actor: { staff_id|null, role, name }, viaVoice? }
+ * (viaVoice: the message was a voice note; things that message someone else
+ * then need a "yes" first)
  * Returns a plain object the AI reads. Errors are returned, never thrown, so
  * the AI can explain them kindly.
  */
@@ -374,6 +396,19 @@ export async function executeOpsTool(name, input = {}, ctx) {
         const list = await listActiveStaff(owner_user_id);
         const p = pickStaff(list, input.assignee);
         if (p.error) return p;
+        if (ctx.viaVoice) {
+          // A voice note can be misheard. Nothing is created or sent until the
+          // manager confirms (a typed or spoken "yes" in the next message).
+          return {
+            confirmation_required: true,
+            summary: {
+              assignee: p.staff.name,
+              title: String(input.title || "").trim(),
+              due: whenLabel(input.due),
+            },
+            note: "NOT created yet and nobody was messaged. Tell the manager exactly what you understood (who, what, when) and ask them to reply yes to confirm.",
+          };
+        }
         const { raw, task, duplicate } = await createTask(owner_user_id, {
           title: input.title,
           details: input.details,
@@ -459,10 +494,12 @@ export async function executeOpsTool(name, input = {}, ctx) {
 
       case "ops_set_reminder": {
         let target;
-        const self =
-          actor.staff_id && (await getStaffById(actor.staff_id));
+        const self = actor.staff_id && (await getStaffById(actor.staff_id));
         if (input.person) {
-          const p = pickStaff(await listActiveStaff(owner_user_id), input.person);
+          const p = pickStaff(
+            await listActiveStaff(owner_user_id),
+            input.person,
+          );
           if (p.error) {
             // "me" / their own name for staff
             if (actor.role === "staff" && self) target = self;
@@ -490,6 +527,19 @@ export async function executeOpsTool(name, input = {}, ctx) {
           if (r.error) return r;
           task = r.task;
         }
+        if (ctx.viaVoice && target.staff_id !== actor.staff_id) {
+          // A reminder for SOMEONE ELSE set by voice: confirm first (misheard
+          // name or time would message the wrong person).
+          return {
+            confirmation_required: true,
+            summary: {
+              person: target.name,
+              message: String(input.message || "").trim(),
+              when: whenLabel(input.when),
+            },
+            note: "NOT set yet and nobody was messaged. Tell the manager exactly what you understood (who, what, when) and ask them to reply yes to confirm.",
+          };
+        }
         const { reminder, duplicate } = await createReminder(owner_user_id, {
           staff: target,
           createdBy: actor.staff_id || null,
@@ -511,7 +561,10 @@ export async function executeOpsTool(name, input = {}, ctx) {
         let staffId = null;
         if (actor.role === "staff") staffId = actor.staff_id;
         else if (input.person) {
-          const p = pickStaff(await listActiveStaff(owner_user_id), input.person);
+          const p = pickStaff(
+            await listActiveStaff(owner_user_id),
+            input.person,
+          );
           if (p.error) return p;
           staffId = p.staff.staff_id;
         }

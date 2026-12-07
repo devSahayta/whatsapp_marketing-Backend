@@ -19,6 +19,12 @@ import {
 import { runOpsAssistant } from "../services/opsAiService.js";
 import { alertOwnerTeamPaused } from "../services/opsPausedService.js";
 import { fastReplyForTeam } from "../services/opsFastReplyService.js";
+import { getOpsBalance } from "../services/opsBillingService.js";
+import {
+  transcribeWhatsAppAudio,
+  voiceFailureMessage,
+  VoiceError,
+} from "../services/voiceTranscribeService.js";
 import {
   opsPayloadOf,
   buttonLabelOf,
@@ -122,6 +128,18 @@ function freshHistory(stored) {
   return list.slice(-MODEL_HISTORY);
 }
 
+// A spoken "yes" confirms what the assistant just asked (e.g. a voice assignment).
+const AFFIRM_RE =
+  /^\s*(yes|yeah|yep|yup|ya|haan|haa|han|ok|okay|sure|correct|right|confirm|confirmed|do it|go ahead|seri|aam|हाँ|हां|जी|ठीक है|ஆம்|சரி)[\s.!,]*(please)?[\s.!]*$/i;
+const VOICE_BURST_LIMIT = 8; // voice notes per person in 10 minutes
+const VOICE_BURST_WINDOW_MS = 10 * 60 * 1000;
+const inFlightVoice = new Set(); // wamids being processed right now (this server instance)
+
+const clip = (t, n = 240) =>
+  t.length > n ? `${t.slice(0, n).trimEnd()}...` : t;
+const pausedText = (business) =>
+  `The team assistant is paused right now. Please ask ${business} to top up Samvaadik credits.`;
+
 export async function handleTeamMemberMessage(link, from, message) {
   await markReadWithTyping(message.id);
 
@@ -145,12 +163,13 @@ export async function handleTeamMemberMessage(link, from, message) {
   }
 
   const business = await getBusinessName(link.user_id);
-  const text = textOf(message);
+  const isVoice = message.type === "audio";
+  const text = isVoice ? "" : textOf(message); // a voice note is read further below
 
   if (text === null) {
     await sendAssistantWhatsAppText(
       from,
-      "I can only read text messages here for now. Voice notes will be supported soon.",
+      "I can read text and voice notes here. Could you send that as text or a voice note?",
     );
     return;
   }
@@ -193,7 +212,7 @@ export async function handleTeamMemberMessage(link, from, message) {
 
   // A tap on one of our template buttons (task list, reminder, check-in):
   // a fixed reply from the database, no AI and no credits.
-  const payload = opsPayloadOf(message);
+  const payload = isVoice ? null : opsPayloadOf(message);
   if (payload) {
     const stored = await getSessionMessages(link.link_id);
     if (message.id && stored.some((m) => m.wamid === message.id)) return;
@@ -209,7 +228,12 @@ export async function handleTeamMemberMessage(link, from, message) {
       const at = new Date().toISOString();
       await saveSessionMessages(link.link_id, [
         ...freshHistory(stored),
-        { role: "user", content: buttonLabelOf(message), wamid: message.id || null, at },
+        {
+          role: "user",
+          content: buttonLabelOf(message),
+          wamid: message.id || null,
+          at,
+        },
         { role: "assistant", content: reply, at },
       ]);
       return;
@@ -225,6 +249,10 @@ export async function handleTeamMemberMessage(link, from, message) {
     );
     return;
   }
+  if (isVoice) {
+    await handleVoiceNote(link, from, message, staff, business);
+    return;
+  }
   if (!text) {
     await sendAssistantWhatsAppText(from, "Could you say that again as text?");
     return;
@@ -234,27 +262,56 @@ export async function handleTeamMemberMessage(link, from, message) {
   // Meta can deliver the same message twice; never run (or charge) it twice.
   if (message.id && stored.some((m) => m.wamid === message.id)) return;
 
+  await converse({
+    link,
+    from,
+    staff,
+    business,
+    stored,
+    text,
+    wamid: message.id,
+  });
+}
+
+/**
+ * One turn with the Team assistant for a message that is already text (typed,
+ * or a transcribed voice note). `voice` is set only for voice notes.
+ */
+async function converse({
+  link,
+  from,
+  staff,
+  business,
+  stored,
+  text,
+  wamid,
+  voice = null,
+}) {
   // A chat that has been quiet for hours starts fresh (old lines only cause
   // confusion; LIVE DATA gives the assistant what it needs). Within a chat,
   // only the most recent lines go to the model.
   const history = freshHistory(stored);
 
-  // Simple words ("tasks", "done 2", "ho gaya 2") are answered from the
-  // database without the AI: instant, and no credits.
-  const fast = await fastReplyForTeam({
-    owner_user_id: link.user_id,
-    staff,
-    role: staff.role === "manager" ? "manager" : "staff",
-    history,
-    text,
-  });
+  // Simple typed words ("tasks", "done 2", "ho gaya 2") are answered from
+  // the database without the AI: instant, and no credits. Not for voice
+  // notes: those go through the AI, which shows "Heard: ..." first, asks for
+  // a "yes" when needed, and charges the speech-to-text.
+  const fast = voice
+    ? null
+    : await fastReplyForTeam({
+        owner_user_id: link.user_id,
+        staff,
+        role: staff.role === "manager" ? "manager" : "staff",
+        history,
+        text,
+      });
   if (fast) {
     console.log(`[OpsFast] staff=${staff.staff_id} "${text.slice(0, 30)}" answered without AI`);
     await sendAssistantWhatsAppText(from, fast);
     const at = new Date().toISOString();
     await saveSessionMessages(link.link_id, [
       ...history,
-      { role: "user", content: text, wamid: message.id || null, at },
+      { role: "user", content: text, wamid: wamid || null, at },
       { role: "assistant", content: fast, at },
     ]);
     return;
@@ -265,8 +322,9 @@ export async function handleTeamMemberMessage(link, from, message) {
     {
       role: "user",
       content: text,
-      wamid: message.id || null,
+      wamid: wamid || null,
       at: new Date().toISOString(),
+      ...(voice ? { voice: true } : {}),
     },
   ];
   await saveSessionMessages(link.link_id, withUser);
@@ -280,9 +338,16 @@ export async function handleTeamMemberMessage(link, from, message) {
     },
     businessName: business,
     history: withUser,
+    voice: voice ? { ...voice, confirms: AFFIRM_RE.test(text) } : null,
   });
 
-  await sendAssistantWhatsAppText(from, result.text);
+  // For a voice note, the person first sees what was heard (so a mistake is
+  // obvious), then the answer.
+  const reply =
+    voice && !result.paused
+      ? `_Heard: "${clip(text)}"_\n\n${result.text}`
+      : result.text;
+  await sendAssistantWhatsAppText(from, reply);
   if (result.paused) {
     // Out of credits: tell the owner too (dashboard + WhatsApp, once per 12h).
     await alertOwnerTeamPaused({
@@ -304,5 +369,77 @@ export async function handleTeamMemberMessage(link, from, message) {
         at: new Date().toISOString(),
       },
     ]);
+  }
+}
+
+/** A voice note from an active team member: transcribe, then talk like text. */
+async function handleVoiceNote(link, from, message, staff, business) {
+  const wamid = message.id || null;
+  if (wamid && inFlightVoice.has(wamid)) return; // same delivery arrived twice at once
+  if (wamid) inFlightVoice.add(wamid);
+  try {
+    const stored = await getSessionMessages(link.link_id);
+    if (wamid && stored.some((m) => m.wamid === wamid)) return;
+
+    // Too many voice notes in a few minutes: ask them to slow down.
+    const recent = stored.filter(
+      (m) =>
+        m.voice &&
+        m.at &&
+        Date.now() - new Date(m.at).getTime() < VOICE_BURST_WINDOW_MS,
+    );
+    if (recent.length >= VOICE_BURST_LIMIT) {
+      await sendAssistantWhatsAppText(
+        from,
+        "That's a lot of voice notes at once. Please give me a minute, or type your message.",
+      );
+      return;
+    }
+
+    // Don't download or transcribe anything if the owner has no credits left.
+    if ((await getOpsBalance(link.user_id)) < 1) {
+      await sendAssistantWhatsAppText(from, pausedText(business));
+      await alertOwnerTeamPaused({
+        owner_user_id: link.user_id,
+        staffName: staff.name,
+      });
+      return;
+    }
+
+    let heard;
+    try {
+      heard = await transcribeWhatsAppAudio(message);
+    } catch (err) {
+      const reason = err instanceof VoiceError ? err.reason : "unavailable";
+      if (
+        !(err instanceof VoiceError) ||
+        reason === "unavailable" ||
+        reason === "download_failed"
+      ) {
+        console.error(
+          "[OpsVoice] could not process voice note:",
+          err?.message || err,
+        );
+      }
+      await sendAssistantWhatsAppText(from, voiceFailureMessage(reason));
+      return;
+    }
+
+    await converse({
+      link,
+      from,
+      staff,
+      business,
+      stored,
+      text: heard.text,
+      wamid,
+      voice: {
+        seconds: heard.seconds,
+        realRupees: heard.realRupees,
+        provider: heard.provider,
+      },
+    });
+  } finally {
+    if (wamid) inFlightVoice.delete(wamid);
   }
 }
