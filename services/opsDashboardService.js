@@ -1,0 +1,177 @@
+// services/opsDashboardService.js
+//
+// Team (Operations Assistant) – Phase 5: read-only task list for the owner's
+// dashboard (Team page → Tasks tab). Nothing here changes data.
+//
+// Filters (all optional):
+//   status   open (open + in progress, default) | overdue | done | cancelled | all
+//   staff_id one team member
+//   day      "YYYY-MM-DD" in the business's timezone: tasks due that day, or
+//            finished that day
+//   page     1, 2, … (PAGE_SIZE tasks per page)
+//
+// Every query is limited to the signed-in owner's own tasks.
+
+import { supabase } from "../config/supabase.js";
+import { safeTz, localNow, dayStartUtc } from "./opsDigestService.js";
+
+const PAGE_SIZE = 25;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const TASK_FILTERS = ["open", "overdue", "done", "cancelled", "all"];
+const OPEN = ["open", "in_progress"];
+
+function badInput(message) {
+  const err = new Error(message);
+  err.status = 400;
+  err.code = "BAD_FILTER";
+  return err;
+}
+
+async function businessTz(owner_user_id) {
+  const { data } = await supabase
+    .from("ops_settings")
+    .select("timezone")
+    .eq("owner_user_id", owner_user_id)
+    .maybeSingle();
+  return safeTz(data?.timezone);
+}
+
+function dayRange(tz, day) {
+  const start = dayStartUtc(tz, day);
+  // The next local day's start (handles days that are not exactly 24h).
+  const next = localNow(tz, new Date(start.getTime() + DAY_MS + 2 * 60 * 60 * 1000)).day;
+  return { from: start.toISOString(), to: dayStartUtc(tz, next).toISOString() };
+}
+
+function applyStatus(q, status, nowIso) {
+  if (status === "open") return q.in("status", OPEN);
+  if (status === "overdue") return q.in("status", OPEN).lt("due_at", nowIso);
+  if (status === "done") return q.eq("status", "done");
+  if (status === "cancelled") return q.eq("status", "cancelled");
+  return q; // all
+}
+
+export async function listTasksForDashboard(
+  owner_user_id,
+  { status = "open", staff_id = null, day = null, page = 1 } = {},
+) {
+  if (!TASK_FILTERS.includes(status)) throw badInput("Unknown status filter.");
+  if (staff_id && !UUID_RE.test(staff_id)) throw badInput("Unknown team member.");
+  if (day && !DAY_RE.test(day)) throw badInput("Please pick a valid date.");
+  const pageNo = Math.min(Math.max(parseInt(page, 10) || 1, 1), 200);
+
+  const tz = await businessTz(owner_user_id);
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  let q = supabase
+    .from("ops_tasks")
+    .select(
+      "task_id, title, details, status, priority, assigned_to, created_by, due_at, completed_at, created_at",
+      { count: "exact" },
+    )
+    .eq("owner_user_id", owner_user_id);
+  q = applyStatus(q, status, nowIso);
+  if (staff_id) q = q.eq("assigned_to", staff_id);
+  if (day) {
+    const { from, to } = dayRange(tz, day);
+    q = q.or(
+      `and(due_at.gte.${from},due_at.lt.${to}),and(completed_at.gte.${from},completed_at.lt.${to})`,
+    );
+  }
+
+  // Unfinished work: soonest due first (no due date last).
+  // Finished / all: most recently changed first.
+  if (status === "open" || status === "overdue") {
+    q = q
+      .order("due_at", { ascending: true, nullsFirst: false })
+      .order("created_at", { ascending: false });
+  } else if (status === "done") {
+    q = q.order("completed_at", { ascending: false, nullsFirst: false });
+  } else {
+    q = q.order("created_at", { ascending: false });
+  }
+  const offset = (pageNo - 1) * PAGE_SIZE;
+  q = q.range(offset, offset + PAGE_SIZE - 1);
+
+  const [{ data, error, count }, staffRes, assignedRes] = await Promise.all([
+    q,
+    supabase
+      .from("ops_staff")
+      .select("staff_id, name, role, status")
+      .eq("owner_user_id", owner_user_id),
+    supabase
+      .from("ops_tasks")
+      .select("assigned_to")
+      .eq("owner_user_id", owner_user_id)
+      .limit(5000),
+  ]);
+  if (error) throw error;
+  if (staffRes.error) throw staffRes.error;
+  if (assignedRes.error) throw assignedRes.error;
+  const hasTasks = new Set((assignedRes.data || []).map((r) => r.assigned_to));
+
+  const people = new Map((staffRes.data || []).map((s) => [s.staff_id, s]));
+  const tasks = (data || []).map((t) => {
+    const who = people.get(t.assigned_to);
+    const by = t.created_by ? people.get(t.created_by) : null;
+    return {
+      task_id: t.task_id,
+      title: t.title,
+      details: t.details || null,
+      status: t.status,
+      priority: t.priority || "normal",
+      assigned_to: who
+        ? { staff_id: who.staff_id, name: who.name, removed: who.status === "removed" }
+        : null,
+      created_by: t.created_by ? by?.name || "A team member" : "You",
+      due_at: t.due_at,
+      completed_at: t.completed_at,
+      created_at: t.created_at,
+      overdue:
+        OPEN.includes(t.status) && !!t.due_at && new Date(t.due_at) < now,
+    };
+  });
+
+  return {
+    tasks,
+    page: pageNo,
+    page_size: PAGE_SIZE,
+    total: count || 0,
+    timezone: tz,
+    summary: await taskCounts(owner_user_id, tz, now),
+    // For the person filter: current team members, plus removed people who
+    // still have tasks (so their old work can be looked up).
+    people: (staffRes.data || [])
+      .filter((s) => s.status !== "removed" || hasTasks.has(s.staff_id))
+      .map((s) => ({ staff_id: s.staff_id, name: s.name, removed: s.status === "removed" }))
+      .sort((a, b) => a.removed - b.removed || a.name.localeCompare(b.name)),
+  };
+}
+
+/** The numbers at the top of the Tasks tab: open, overdue, done today. */
+async function taskCounts(owner_user_id, tz, now) {
+  const head = () =>
+    supabase
+      .from("ops_tasks")
+      .select("task_id", { count: "exact", head: true })
+      .eq("owner_user_id", owner_user_id);
+  const today = dayRange(tz, localNow(tz, now).day);
+  const [open, overdue, doneToday] = await Promise.all([
+    head().in("status", OPEN),
+    head().in("status", OPEN).lt("due_at", now.toISOString()),
+    head()
+      .eq("status", "done")
+      .gte("completed_at", today.from)
+      .lt("completed_at", today.to),
+  ]);
+  for (const r of [open, overdue, doneToday]) if (r.error) throw r.error;
+  return {
+    open: open.count || 0,
+    overdue: overdue.count || 0,
+    done_today: doneToday.count || 0,
+  };
+}

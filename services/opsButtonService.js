@@ -47,7 +47,7 @@ function line(t, i, withPerson = false) {
   return `${i + 1}. ${who}*${t.title}*${due}${state}`;
 }
 
-async function myTasksText(owner_user_id, staff) {
+export async function myTasksText(owner_user_id, staff) {
   const tasks = await listTasks(owner_user_id, {
     assignedTo: staff.staff_id,
     limit: 50,
@@ -61,7 +61,7 @@ async function myTasksText(owner_user_id, staff) {
   );
 }
 
-async function teamTasksText(owner_user_id) {
+export async function teamTasksText(owner_user_id) {
   const tasks = await listTasks(owner_user_id, { limit: 50 });
   if (!tasks.length) return "Nobody on the team has an open task right now.";
   const lines = tasks.slice(0, LIST_MAX).map((t, i) => line(t, i, true));
@@ -69,7 +69,7 @@ async function teamTasksText(owner_user_id) {
   return `${tasks.length} open task${tasks.length === 1 ? "" : "s"} in the team:\n${lines.join("\n")}`;
 }
 
-async function timezoneOf(owner_user_id) {
+export async function timezoneOf(owner_user_id) {
   const { data } = await supabase
     .from("ops_settings")
     .select("timezone")

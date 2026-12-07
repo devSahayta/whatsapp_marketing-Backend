@@ -20,6 +20,7 @@ import {
   removeStaffMember,
 } from "../services/opsService.js";
 import { isAssistantConfigured } from "../services/samvaadikWaService.js";
+import { listTasksForDashboard } from "../services/opsDashboardService.js";
 
 function fail(res, err, label) {
   if (err?.status) {
@@ -165,5 +166,22 @@ export const updateScheduleSettings = async (req, res) => {
     return res.json({ success: true, schedule });
   } catch (err) {
     return fail(res, err, "updateScheduleSettings");
+  }
+};
+
+// Read-only task list for the Team page → Tasks tab (Phase 5)
+export const getTasks = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    const { status, staff_id, day, page } = req.query || {};
+    const result = await listTasksForDashboard(req.user.user_id, {
+      status: status || "open",
+      staff_id: staff_id || null,
+      day: day || null,
+      page,
+    });
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return fail(res, err, "getTasks");
   }
 };

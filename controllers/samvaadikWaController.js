@@ -50,6 +50,7 @@ import {
   handleOpsButton,
 } from "../services/opsButtonService.js";
 import { isOpsEnabled } from "../services/opsSettingsService.js";
+import { fastReplyForOwner } from "../services/opsFastReplyService.js";
 import { getBusinessName } from "../services/opsService.js";
 
 // ── Dashboard endpoints (Kinde-authed) ──────────────────────────────────────
@@ -692,6 +693,27 @@ export async function processAssistantInbound(value) {
     if (message.id && history.some((m) => m.wamid === message.id)) {
       console.log("[SamvaadikWA] Duplicate delivery ignored:", message.id);
       return;
+    }
+
+    // Team switched on: "tasks" / "summary" get a fixed reply from the
+    // database (no AI, no credits). Not while the assistant is waiting for
+    // an answer about something else (e.g. confirming a campaign).
+    if ((await isOpsEnabled(link.user_id)) && !(await getPendingAction(link.link_id))) {
+      const fast = await fastReplyForOwner({
+        owner_user_id: link.user_id,
+        business: await getBusinessName(link.user_id),
+        text,
+      });
+      if (fast) {
+        console.log(`[OpsFast] owner=${link.user_id} "${text.slice(0, 30)}" answered without AI`);
+        await sendAssistantWhatsAppText(from, fast);
+        await saveSessionMessages(link.link_id, [
+          ...history,
+          { role: "user", content: text, wamid: message.id || null },
+          { role: "assistant", content: fast },
+        ]);
+        return;
+      }
     }
 
     const withUser = [

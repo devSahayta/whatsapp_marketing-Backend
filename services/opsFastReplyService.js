@@ -1,0 +1,173 @@
+// services/opsFastReplyService.js
+//
+// Team (Operations Assistant), Phase 5: fast replies.
+// Very simple messages are answered straight from the database, WITHOUT the
+// AI, so they cost the owner no credits and reply instantly:
+//
+//   Team member / manager
+//     "tasks", "my tasks", "mere tasks", "kaam" ...  -> their open tasks
+//     "team tasks"  (manager)                        -> the team's open tasks
+//     "done 2", "2 done", "ho gaya 2" ...            -> marks task no. 2 of the
+//                                                      last list they were sent
+//   Owner (only when Team is switched on)
+//     "tasks", "team tasks"                          -> the team's open tasks
+//     "summary", "aaj ka summary" ...                -> today's team summary
+//
+// Anything else, or anything we are not sure about, returns null and the
+// message goes to the AI exactly as before. Same replies as the template
+// buttons (opsButtonService), so both always agree.
+
+import { listTasks } from "./opsTaskService.js";
+import { markDoneFromButton } from "./opsReminderService.js";
+import { summaryData } from "./opsDigestService.js";
+import { myTasksText, teamTasksText, timezoneOf } from "./opsButtonService.js";
+
+const MY_TASKS = new Set([
+  "task", "tasks", "my task", "my tasks", "show my tasks", "show tasks",
+  "task list", "my task list", "list", "pending", "pending tasks", "open tasks",
+  "mere tasks", "mere task", "mera task", "meri tasks", "mera kaam", "mere kaam",
+  "kaam", "kya kaam hai", "aaj ka kaam",
+]);
+const TEAM_TASKS = new Set([
+  "team tasks", "team task", "show team tasks", "all tasks", "team ke tasks",
+  "team ka kaam", "sabke tasks",
+]);
+const SUMMARY = new Set([
+  "summary", "team summary", "daily summary", "today summary", "todays summary",
+  "today's summary", "aaj ka summary", "summary today",
+]);
+// The owner's chat is also the marketing assistant, where words like "list"
+// or "pending" can mean contacts or campaigns. Only clearly-team words here.
+const OWNER_TASKS = new Set([
+  "task", "tasks", "my tasks", "team tasks", "team task", "show team tasks",
+  "all tasks", "open tasks", "pending tasks", "task list", "team ke tasks",
+  "team ka kaam", "sabke tasks",
+]);
+const DONE_WORD =
+  "(?:done|ho gaya|ho gya|hogaya|hogya|ho gyi|ho gayi|complete|completed|finished|finish|khatam|kar diya|kr diya)";
+const DONE_RE = new RegExp(
+  `^(?:${DONE_WORD}\\s*(?:no\\.?|number|#)?\\s*(\\d{1,2})|(?:no\\.?\\s*|#)?(\\d{1,2})\\s*(?:is\\s+)?${DONE_WORD})$`,
+);
+
+/** Lower-case, single spaces, no punctuation at the ends. */
+export function normalizeCommand(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[’`]/g, "'")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s.!?,*_~-]+|[\s.!?,*_~-]+$/g, "")
+    .trim();
+}
+
+/**
+ * What a message asks for, or null.
+ * { kind: "my_tasks" | "team_tasks" | "summary" | "done", n? }
+ */
+export function matchFastCommand(text) {
+  const t = normalizeCommand(text);
+  if (!t || t.length > 40) return null;
+  if (MY_TASKS.has(t)) return { kind: "my_tasks" };
+  if (TEAM_TASKS.has(t)) return { kind: "team_tasks" };
+  if (SUMMARY.has(t)) return { kind: "summary" };
+  const m = t.match(DONE_RE);
+  if (m) {
+    const n = Number(m[1] || m[2]);
+    if (n >= 1) return { kind: "done", n };
+  }
+  return null;
+}
+
+const normTitle = (s) =>
+  String(s || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+/**
+ * The numbered task list in the most recent message we sent this person
+ * (morning list, "Show my tasks", reminders list, …). Lines look like
+ * "2. *Title* - due today 4:00 pm" or "2. Ravi - *Title*".
+ * Returns Map(number -> title), or null if no recent list.
+ */
+export function lastNumberedList(history) {
+  const LINE_RE = /^\s*(\d{1,2})\.\s+(?:[^*\n]{1,60}?\s-\s)?\*([^*\n]+)\*/gm;
+  for (let i = (history || []).length - 1; i >= 0; i--) {
+    const m = history[i];
+    if (m?.role !== "assistant" || typeof m.content !== "string") continue;
+    const map = new Map();
+    for (const x of m.content.matchAll(LINE_RE)) {
+      if (!map.has(Number(x[1]))) map.set(Number(x[1]), x[2].trim());
+    }
+    if (map.size) return map;
+  }
+  return null;
+}
+
+/**
+ * Team member or manager. Returns the reply text, or null to let the AI
+ * handle the message.
+ */
+export async function fastReplyForTeam({ owner_user_id, staff, role, history, text }) {
+  const cmd = matchFastCommand(text);
+  if (!cmd) return null;
+
+  if (cmd.kind === "my_tasks") return myTasksText(owner_user_id, staff);
+  if (cmd.kind === "team_tasks") {
+    return role === "manager"
+      ? teamTasksText(owner_user_id)
+      : myTasksText(owner_user_id, staff);
+  }
+  if (cmd.kind !== "done") return null; // "summary" from staff: let the AI answer
+
+  const list = lastNumberedList(history);
+  if (!list) return null; // no list to point at: the AI asks which task
+  const title = list.get(cmd.n);
+  if (!title) {
+    return `There's no number ${cmd.n} in your last list. Send *tasks* to see your tasks again.`;
+  }
+
+  // Find that task among THIS person's open tasks. If it isn't theirs (a
+  // manager's team list) or the title matches more than one, the AI decides.
+  const open = await listTasks(owner_user_id, { assignedTo: staff.staff_id, limit: 50 });
+  const matches = open.filter((t) => normTitle(t.title) === normTitle(title));
+  if (matches.length !== 1) {
+    if (matches.length === 0 && role !== "manager") {
+      const any = await listTasks(owner_user_id, {
+        assignedTo: staff.staff_id,
+        statuses: ["done", "cancelled"],
+        limit: 50,
+      });
+      if (any.some((t) => normTitle(t.title) === normTitle(title))) {
+        return `*${title}* is already closed. Send *tasks* to see what's still open.`;
+      }
+    }
+    return null;
+  }
+
+  const r = await markDoneFromButton(owner_user_id, staff, matches[0].task_id);
+  if (r.error) return null;
+  if (r.already) return `*${r.task.title}* is already closed. Nothing more to do.`;
+  return (
+    `Marked *${r.task.title}* as done.` +
+    (r.creator_notified ? " Whoever gave it has been told." : "")
+  );
+}
+
+/** Owner (Team switched on). Returns the reply text, or null. */
+export async function fastReplyForOwner({ owner_user_id, business, text }) {
+  const cmd = matchFastCommand(text);
+  if (!cmd) return null;
+  if (cmd.kind === "my_tasks" || cmd.kind === "team_tasks") {
+    if (!OWNER_TASKS.has(normalizeCommand(text))) return null;
+    return teamTasksText(owner_user_id);
+  }
+  if (cmd.kind === "summary") {
+    const s = await summaryData({
+      owner_user_id,
+      business,
+      timezone: await timezoneOf(owner_user_id),
+    });
+    return s.text;
+  }
+  return null; // "done 2" from the owner: the assistant handles it
+}

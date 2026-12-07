@@ -17,6 +17,8 @@ import {
   clearSession,
 } from "../services/samvaadikWaService.js";
 import { runOpsAssistant } from "../services/opsAiService.js";
+import { alertOwnerTeamPaused } from "../services/opsPausedService.js";
+import { fastReplyForTeam } from "../services/opsFastReplyService.js";
 import {
   opsPayloadOf,
   buttonLabelOf,
@@ -237,6 +239,27 @@ export async function handleTeamMemberMessage(link, from, message) {
   // only the most recent lines go to the model.
   const history = freshHistory(stored);
 
+  // Simple words ("tasks", "done 2", "ho gaya 2") are answered from the
+  // database without the AI: instant, and no credits.
+  const fast = await fastReplyForTeam({
+    owner_user_id: link.user_id,
+    staff,
+    role: staff.role === "manager" ? "manager" : "staff",
+    history,
+    text,
+  });
+  if (fast) {
+    console.log(`[OpsFast] staff=${staff.staff_id} "${text.slice(0, 30)}" answered without AI`);
+    await sendAssistantWhatsAppText(from, fast);
+    const at = new Date().toISOString();
+    await saveSessionMessages(link.link_id, [
+      ...history,
+      { role: "user", content: text, wamid: message.id || null, at },
+      { role: "assistant", content: fast, at },
+    ]);
+    return;
+  }
+
   const withUser = [
     ...history,
     {
@@ -260,6 +283,13 @@ export async function handleTeamMemberMessage(link, from, message) {
   });
 
   await sendAssistantWhatsAppText(from, result.text);
+  if (result.paused) {
+    // Out of credits: tell the owner too (dashboard + WhatsApp, once per 12h).
+    await alertOwnerTeamPaused({
+      owner_user_id: link.user_id,
+      staffName: staff.name,
+    });
+  }
   if (!result.paused) {
     // The saved chat keeps a short record of what was REALLY done (not shown
     // to the person), so the AI never has to guess from its own wording.

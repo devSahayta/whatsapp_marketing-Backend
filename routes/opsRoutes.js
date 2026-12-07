@@ -12,6 +12,7 @@ import {
   deleteStaff,
   getScheduleSettings,
   updateScheduleSettings,
+  getTasks,
 } from "../controllers/opsController.js";
 import {
   runOpsReminders,
@@ -35,5 +36,7 @@ router.post("/staff", ...auth, createStaff);
 router.patch("/staff/:staff_id", ...auth, patchStaff);
 router.post("/staff/:staff_id/invite", ...auth, resendInvite);
 router.delete("/staff/:staff_id", ...auth, deleteStaff);
+
+router.get("/tasks", ...auth, getTasks);
 
 export default router;
