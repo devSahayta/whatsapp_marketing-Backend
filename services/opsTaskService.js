@@ -10,7 +10,12 @@ import {
   getSessionMessages,
   saveSessionMessages,
 } from "./samvaadikWaService.js";
-import { reachStaff, reachOwner } from "./opsNotifyService.js";
+import {
+  reachStaff,
+  reachOwner,
+  firstName,
+  OPS_PAYLOAD,
+} from "./opsNotifyService.js";
 
 export const TASK_STATUSES = ["open", "in_progress", "done", "cancelled"];
 export const PRIORITIES = ["low", "normal", "high"];
@@ -157,6 +162,7 @@ function shapeTask(t, names) {
     status: t.status,
     priority: t.priority,
     assigned_to: names.get(t.assigned_to) || "someone",
+    given_by: t.created_by ? names.get(t.created_by) || "someone" : "the owner",
     due: dueLabel(t.due_at) || undefined,
   };
 }
@@ -420,22 +426,44 @@ export async function waIdsForOwner(owner_user_id) {
   return (data || []).map((r) => r.wa_id);
 }
 
-/** Tell whoever created a task that it is done (best effort). */
-export async function notifyTaskCreator(owner_user_id, rawTask, text) {
+/**
+ * Tell whoever created a task that it is done (best effort).
+ * Inside their 24-hour window they get `text`. Outside it, when `done` is
+ * given ({ doer, report, missing }), the ops_task_done template is sent.
+ */
+export async function notifyTaskCreator(owner_user_id, rawTask, text, done = null) {
+  const template = (name) =>
+    done
+      ? {
+          name: "ops_task_done",
+          params: [
+            firstName(name),
+            done.doer || "A team member",
+            rawTask.title,
+            done.report || "no details given",
+            done.missing || "nothing",
+          ],
+          payloads: [OPS_PAYLOAD.TEAM_TASKS],
+        }
+      : null;
   try {
     if (rawTask.created_by) {
       const { data } = await supabase
         .from("ops_staff")
-        .select("phone, status")
+        .select("name, phone, status")
         .eq("staff_id", rawTask.created_by)
         .maybeSingle();
       if (data && data.status === "active") {
-        return await notifyStaffMember(data, text);
+        return await notifyStaffMember(data, text, template(data.name));
       }
       return { ok: false, error: "creator not active" };
     }
-    // Text only (no template for this): sent if the owner's window is open.
-    return await reachOwner(owner_user_id, { text });
+    const { data: owner } = await supabase
+      .from("users")
+      .select("name")
+      .eq("user_id", owner_user_id)
+      .maybeSingle();
+    return await reachOwner(owner_user_id, { text, template: template(owner?.name) });
   } catch (err) {
     console.error("[OpsTasks] notifyTaskCreator failed:", err);
     return { ok: false, error: err.message };

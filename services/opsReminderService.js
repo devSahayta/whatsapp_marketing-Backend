@@ -624,6 +624,7 @@ export async function markDoneFromButton(owner_user_id, staff, taskId) {
     owner_user_id,
     data,
     `${staff.name} finished: *${data.title}*`,
+    { doer: staff.name },
   );
   return { done: true, task: data, creator_notified: !!n?.ok };
 }

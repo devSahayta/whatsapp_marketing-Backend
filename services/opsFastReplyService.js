@@ -144,6 +144,10 @@ export async function fastReplyForTeam({ owner_user_id, staff, role, history, te
     return null;
   }
 
+  // A task with instructions ("give the time needed for each task") may ask
+  // for something back: the AI checks the reply against it, so let it decide.
+  if (String(matches[0].details || "").trim()) return null;
+
   const r = await markDoneFromButton(owner_user_id, staff, matches[0].task_id);
   if (r.error) return null;
   if (r.already) return `*${r.task.title}* is already closed. Nothing more to do.`;

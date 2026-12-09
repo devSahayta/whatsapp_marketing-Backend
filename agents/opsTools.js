@@ -90,7 +90,7 @@ const DEFS = {
   ops_update_task: {
     name: "ops_update_task",
     description:
-      "Change a task's status. Staff can set in_progress or done on their own tasks. Managers and owners can also set cancelled or open on any task.",
+      "Change a task's status. Staff can set in_progress or done on their own tasks. Managers and owners can also set cancelled or open on any task. When marking done, pass what the person delivered in report, and anything the task asked for that they did not give in missing: both are sent to whoever gave the task.",
     input_schema: {
       type: "object",
       properties: {
@@ -98,6 +98,16 @@ const DEFS = {
         status: {
           type: "string",
           enum: ["open", "in_progress", "done", "cancelled"],
+        },
+        report: {
+          type: "string",
+          description:
+            "Only with done: what the person gave for this task (the answer, numbers, list, times), in their own meaning. Do not add anything they did not say.",
+        },
+        missing: {
+          type: "string",
+          description:
+            "Only with done, and only if they insisted it is finished without giving everything the task asked for: what is still missing, in a few words.",
         },
       },
       required: ["task", "status"],
@@ -280,6 +290,15 @@ export function opsToolsFor(role) {
 const isPrivileged = (role) => role === "manager" || role === "owner";
 
 /** A deadline / reminder time the way a person says it, for "please confirm" answers. */
+/** One clean line of what someone reported, or "" (WhatsApp formatting removed). */
+function cleanReport(value, max) {
+  const t = String(value || "")
+    .replace(/[*_~`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return t.length > max ? `${t.slice(0, max - 3)}...` : t;
+}
+
 function whenLabel(value) {
   if (!value) return "no deadline";
   try {
@@ -373,15 +392,39 @@ export async function executeOpsTool(name, input = {}, ctx) {
           status,
         );
         let creator_notified;
+        let report_saved;
         if (status === "done" && actor.role !== "owner") {
-          const n = await notifyTaskCreator(
-            owner_user_id,
-            raw,
-            `${actor.name || "A team member"} finished: *${raw.title}*`,
-          );
-          creator_notified = !!n.ok;
+          const report = cleanReport(input.report, 600);
+          const missing = cleanReport(input.missing, 200);
+          // Keep what they delivered with the task (shows in reports/summaries).
+          if (report) {
+            try {
+              await addUpdate(owner_user_id, {
+                staff_id: actor.staff_id,
+                text: report,
+                kind: "update",
+                task_id: raw.task_id,
+              });
+              report_saved = true;
+            } catch (err) {
+              console.error("[OpsTools] saving the task report failed:", err);
+            }
+          }
+          // Whoever gave the task gets the actual answer, not just "finished".
+          // Nobody is messaged about a task they gave themselves.
+          if (raw.created_by !== actor.staff_id) {
+            const n = await notifyTaskCreator(
+              owner_user_id,
+              raw,
+              `${actor.name || "A team member"} finished: *${raw.title}*` +
+                (report ? `\nTheir reply: "${report}"` : "") +
+                (missing ? `\nNot given: ${missing}` : ""),
+              { doer: actor.name, report, missing },
+            );
+            creator_notified = !!n.ok;
+          }
         }
-        return { updated: true, task, creator_notified };
+        return { updated: true, task, creator_notified, report_saved };
       }
 
       case "ops_list_staff": {

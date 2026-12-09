@@ -46,7 +46,7 @@ export const OPS_PAYLOAD = {
 };
 
 /**
- * The six templates (names must match Meta exactly). `text` renders the same
+ * The templates (names must match Meta exactly). `text` renders the same
  * words we sent, so the chat history shows what the person really received.
  */
 export const OPS_TEMPLATES = {
@@ -69,6 +69,11 @@ export const OPS_TEMPLATES = {
   ops_owner_summary: {
     text: ([name, business, done, open, overdue, updated]) =>
       `Hi ${name}, here is today's team summary for ${business}: ${done} tasks done, ${open} still open and ${overdue} overdue. ${updated} of your team sent an update today. Tap below for the details.`,
+  },
+  // To whoever gave a task, when it is finished (Phase 5).
+  ops_task_done: {
+    text: ([name, who, title, reply, missing]) =>
+      `Hi ${name}, ${who} has finished the task: ${title}. Their reply: ${reply}. Still missing: ${missing}. Tap below to see your team's tasks.`,
   },
   ops_task_escalation: {
     text: ([name, who, title, due]) =>

@@ -9,11 +9,26 @@
 import { listTasks, listActiveStaff } from "./opsTaskService.js";
 
 const MAX_TASKS_SHOWN = 20;
+const DETAILS_MAX = 300;
 
 function line(t) {
   const due = t.due ? ` — due ${t.due}` : "";
   const state = t.status === "in_progress" ? " (in progress)" : "";
   return `${t.title}${due}${state}`;
+}
+
+/** One of the person's OWN tasks, with who gave it and what it asks for. */
+function ownLine(t, i, actorName) {
+  const from =
+    t.given_by && t.given_by !== actorName ? ` (given by ${t.given_by})` : "";
+  let out = `${i + 1}. ${line(t)}${from}`;
+  const details = String(t.details || "").replace(/\s+/g, " ").trim();
+  if (details) {
+    const short =
+      details.length > DETAILS_MAX ? `${details.slice(0, DETAILS_MAX)}...` : details;
+    out += `\n   Asked for: ${short}`;
+  }
+  return out;
 }
 
 export async function buildSnapshot({ owner_user_id, actor }) {
@@ -27,7 +42,7 @@ export async function buildSnapshot({ owner_user_id, actor }) {
     out.push(
       mine.length
         ? `${actor.name}'s open tasks (${mine.length}):\n` +
-            mine.map((t, i) => `${i + 1}. ${line(t)}`).join("\n")
+            mine.map((t, i) => ownLine(t, i, actor.name)).join("\n")
         : `${actor.name} has no open tasks.`,
     );
 
