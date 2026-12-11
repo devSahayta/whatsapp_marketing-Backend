@@ -838,9 +838,17 @@ export async function listTemplatesPaginated(req, res) {
     const status = req.query.status; // "ALL" | "APPROVED" | "PENDING" | "REJECTED" | "PAUSED"
     const type = (req.query.type || "ALL").toUpperCase(); // "ALL" | "TEXT" | "MEDIA" | "CAROUSEL"
 
-    // escape % and _ so user input can't break the LIKE pattern
-    const likePattern = (value) =>
-      `%${value.replace(/[%_]/g, (m) => `\\${m}`)}%`;
+    // Meta template names can't contain spaces, so they are stored with
+    // underscores (e.g. "test_template_20"). Treat spaces and underscores in
+    // the search term as interchangeable so typing "test te" still matches.
+    // The term is split on spaces/underscores, each token escaped so user
+    // input can't break the LIKE pattern, then joined with % wildcards.
+    const likePattern = (value) => {
+      const escape = (s) => s.replace(/[%_]/g, (m) => `\\${m}`);
+      const tokens = value.split(/[\s_]+/).filter(Boolean).map(escape);
+      if (!tokens.length) return `%${escape(value)}%`;
+      return `%${tokens.join("%")}%`;
+    };
 
     const applySearch = (q) => {
       if (!search) return q;
