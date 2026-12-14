@@ -34,6 +34,9 @@ const CHANGING_TOOLS = new Set([
   "ops_update_task",
   "ops_set_reminder",
   "ops_cancel_reminder",
+  "ops_create_recurring_task",
+  "ops_pause_recurring_task",
+  "ops_create_checklist",
 ]);
 // A reply that CLAIMS an action was done: "I've saved...", "...is now marked
 // done", or a sentence that starts with "Assigned ...". Words like "done" in
@@ -88,7 +91,9 @@ ${
   1. If LIVE DATA shows a matching open task for them, use it.
   2. If not (none, or only a finished one), first give the task with ops_assign_task, due at the "tell me by" time.
   3. Then call ops_set_reminder with person, the reminder time, the task, and follow_up_after_minutes = minutes from the reminder time to the "tell me by" time (5:00 -> 5:30 = 30).
-  Confirm both in one or two lines.`
+  Confirm both in one or two lines.
+- Set up a recurring task with ops_create_recurring_task when ${first} describes something that happens on a schedule (e.g. "every morning at 9, Ravi cleans the showcase", "every weekday at 6pm Meena counts the till"). It will keep creating and assigning itself; ${first} doesn't need to repeat the request. Use ops_list_recurring_tasks / ops_pause_recurring_task to show or stop one.
+- Save a checklist with ops_create_checklist when ${first} describes a named routine as a list of steps (e.g. "make an opening checklist: unlock, turn on lights, check the fridge temperature"). Attach a saved checklist to a task by passing its name in ops_assign_task's \`checklist\` input — use ops_list_checklists first if you need to check the exact name. The steps are sent and checked off on WhatsApp automatically; you do not walk the person through them yourself.`
     : `- Show ${first}'s tasks.
 - Save the work updates and blockers ${first} reports.
 - Mark their tasks in progress or done.
@@ -368,6 +373,22 @@ export async function runOpsAssistant({
           } else if (block.name === "ops_cancel_reminder") {
             actions.push(
               `cancelled the reminder "${result.reminder?.message}" for ${result.reminder?.for}`,
+            );
+          } else if (block.name === "ops_create_recurring_task") {
+            actions.push(
+              result.already_existed
+                ? `recurring task "${result.recurring?.title}" for ${result.recurring?.assigned_to} already existed (not created again)`
+                : `set up a recurring task "${result.recurring?.title}" for ${result.recurring?.assigned_to}`,
+            );
+          } else if (block.name === "ops_pause_recurring_task") {
+            actions.push(
+              `${result.recurring?.status === "paused" ? "paused" : "resumed"} the recurring task "${result.recurring?.title}"`,
+            );
+          } else if (block.name === "ops_create_checklist") {
+            actions.push(
+              result.replaced
+                ? `updated the checklist "${result.checklist?.name}"`
+                : `saved a new checklist "${result.checklist?.name}"`,
             );
           } else {
             actions.push(

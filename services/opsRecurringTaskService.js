@@ -16,9 +16,13 @@
 // billed the same way every other AI step already is.
 
 import { supabase } from "../config/supabase.js";
-import { OpsInputError, PRIORITIES, createTask } from "./opsTaskService.js";
 import {
+  OpsInputError,
+  PRIORITIES,
+  createTask,
   notifyStaffMember,
+} from "./opsTaskService.js";
+import {
   firstName,
   OPS_PAYLOAD,
 } from "./opsNotifyService.js";
