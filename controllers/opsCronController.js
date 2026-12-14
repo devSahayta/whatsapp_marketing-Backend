@@ -7,11 +7,20 @@
 //
 //   POST /api/ops/cron/reminders  – every minute: send what is due (small batch)
 //   POST /api/ops/cron/digests    – every 5 minutes: plan morning / evening /
-//                                   summary messages whose time has come, and
-//                                   delete photo proof older than 30 days
+//                                   summary messages whose time has come, AND
+//                                   (Phase 2, added 11 Dec 2026) materialize
+//                                   due recurring tasks and sweep for overdue
+//                                   escalations, AND delete photo proof older
+//                                   than 30 days. These piggyback on this
+//                                   same 5-minute tick on purpose, so the
+//                                   scheduler repo needs NO changes — it
+//                                   already calls this endpoint and ignores
+//                                   any extra keys in the response.
 
 import { processDueReminders } from "../services/opsReminderService.js";
 import { planDigests } from "../services/opsDigestService.js";
+import { materializeDueRecurringTasks } from "../services/opsRecurringTaskService.js";
+import { runOverdueEscalationSweep } from "../services/opsEscalationService.js";
 import { cleanupExpiredPhotos } from "../services/opsPhotoStore.js";
 
 function authorized(req) {
@@ -20,7 +29,8 @@ function authorized(req) {
 }
 
 export async function runOpsReminders(req, res) {
-  if (!authorized(req)) return res.status(401).json({ message: "Unauthorized" });
+  if (!authorized(req))
+    return res.status(401).json({ message: "Unauthorized" });
   try {
     const result = await processDueReminders({ limit: 10, budgetMs: 7000 });
     res.json({ success: true, ...result });
@@ -31,11 +41,30 @@ export async function runOpsReminders(req, res) {
 }
 
 export async function runOpsDigests(req, res) {
-  if (!authorized(req)) return res.status(401).json({ message: "Unauthorized" });
+  if (!authorized(req))
+    return res.status(401).json({ message: "Unauthorized" });
   try {
     const result = await planDigests();
-    // Photo proof expires after 30 days (a small batch each run; never
-    // blocks the daily messages if it fails).
+
+    // Phase 2 additions. Each is wrapped on its own so a problem in one
+    // never blocks digest planning above or the other, and never changes
+    // this endpoint's HTTP status — the scheduler only reads `.planned`
+    // from this response today, so adding keys here is safe either way.
+    let recurring = { materialized: 0, notified: 0, failed: 0 };
+    try {
+      recurring = await materializeDueRecurringTasks();
+    } catch (err) {
+      console.error("[OpsCron] recurring task materialization failed:", err);
+    }
+
+    let escalations = { escalated: 0, failed: 0 };
+    try {
+      escalations = await runOverdueEscalationSweep();
+    } catch (err) {
+      console.error("[OpsCron] overdue escalation sweep failed:", err);
+    }
+
+    // Photo proof expires after 30 days (a small batch each run).
     let photos = null;
     try {
       photos = await cleanupExpiredPhotos({ limit: 50 });
@@ -43,7 +72,14 @@ export async function runOpsDigests(req, res) {
     } catch (err) {
       console.error("[OpsCron] photo cleanup failed:", err.message);
     }
-    res.json({ success: true, ...result, photos_expired: photos?.expired || 0 });
+
+    res.json({
+      success: true,
+      ...result,
+      recurring,
+      escalations,
+      photos_expired: photos?.expired || 0,
+    });
   } catch (err) {
     console.error("[OpsCron] digests failed:", err);
     res.status(500).json({ success: false, message: err.message });
