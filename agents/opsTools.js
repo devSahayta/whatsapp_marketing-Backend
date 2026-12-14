@@ -39,6 +39,18 @@ import {
 import { getStaffById } from "../services/opsService.js";
 import { firstName, OPS_PAYLOAD } from "../services/opsNotifyService.js";
 import * as taskService from "../services/opsTaskService.js";
+import {
+  createRecurringTask,
+  listRecurringTasks,
+  resolveRecurringTask,
+  setRecurringStatus,
+} from "../services/opsRecurringTaskService.js";
+import {
+  createChecklist,
+  listChecklists,
+  resolveChecklist,
+  startChecklistRun,
+} from "../services/opsChecklistService.js";
 
 const TASK_REF = {
   type: "string",
@@ -138,9 +150,99 @@ const DEFS = {
             "Optional deadline as ISO 8601 with the IST offset, e.g. 2026-12-04T17:00:00+05:30, or a date YYYY-MM-DD. Work it out from the current time given to you.",
         },
         priority: { type: "string", enum: PRIORITIES },
+        checklist: {
+          type: "string",
+          description:
+            "Optional: the name of an existing checklist (see ops_list_checklists) to attach, e.g. an opening or closing routine. Only set this when the person clearly asked for a checklist by name. Leave empty otherwise.",
+        },
       },
       required: ["assignee", "title"],
     },
+  },
+  ops_create_recurring_task: {
+    name: "ops_create_recurring_task",
+    description:
+      "Set up a task that creates and assigns itself automatically on a schedule, e.g. 'every morning at 9, Ravi cleans the showcase'. Only for managers and owners.",
+    input_schema: {
+      type: "object",
+      properties: {
+        assignee: {
+          type: "string",
+          description: "The team member's name (or first name).",
+        },
+        title: { type: "string", description: "Short task title." },
+        details: { type: "string", description: "Optional extra detail." },
+        priority: { type: "string", enum: PRIORITIES },
+        time: {
+          type: "string",
+          description: 'Time of day, 24-hour "HH:MM", e.g. "09:00".',
+        },
+        days: {
+          type: "array",
+          items: { type: "integer", minimum: 0, maximum: 6 },
+          description:
+            "Days of the week it repeats on, 0=Sunday to 6=Saturday. Leave empty for every day.",
+        },
+      },
+      required: ["assignee", "title", "time"],
+    },
+  },
+  ops_list_recurring_tasks: {
+    name: "ops_list_recurring_tasks",
+    description:
+      "List the recurring tasks set up for the team, optionally for one person.",
+    input_schema: {
+      type: "object",
+      properties: {
+        assignee: {
+          type: "string",
+          description: "Optional: a team member's name.",
+        },
+      },
+      required: [],
+    },
+  },
+  ops_pause_recurring_task: {
+    name: "ops_pause_recurring_task",
+    description:
+      "Pause or resume a recurring task, so it stops (or starts again) creating new occurrences.",
+    input_schema: {
+      type: "object",
+      properties: {
+        recurring: {
+          type: "string",
+          description:
+            "A few words of its title, or its recurring_id from a list. Never invent an id.",
+        },
+        action: { type: "string", enum: ["pause", "resume"] },
+      },
+      required: ["recurring", "action"],
+    },
+  },
+  ops_create_checklist: {
+    name: "ops_create_checklist",
+    description:
+      "Save a reusable checklist (a named list of steps), e.g. for opening, closing or a stock count. Give this name to ops_assign_task's `checklist` input to attach it to a task. Only for managers and owners.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: 'Short name, e.g. "Opening checklist".',
+        },
+        steps: {
+          type: "array",
+          items: { type: "string" },
+          description: "The steps in order, 2 to 20 short lines.",
+        },
+      },
+      required: ["name", "steps"],
+    },
+  },
+  ops_list_checklists: {
+    name: "ops_list_checklists",
+    description: "List the saved checklists and their steps.",
+    input_schema: { type: "object", properties: {}, required: [] },
   },
   ops_team_tasks: {
     name: "ops_team_tasks",
@@ -252,6 +354,15 @@ const REMINDER_TOOLS = [
   "ops_cancel_reminder",
 ];
 
+// Phase 2: recurring tasks and checklists are a manager/owner setup job
+// (like assigning a task), not something a staff member does themselves.
+const RECURRING_TOOLS = [
+  "ops_create_recurring_task",
+  "ops_list_recurring_tasks",
+  "ops_pause_recurring_task",
+];
+const CHECKLIST_TOOLS = ["ops_create_checklist", "ops_list_checklists"];
+
 const BY_ROLE = {
   staff: [
     "ops_my_tasks",
@@ -268,6 +379,8 @@ const BY_ROLE = {
     "ops_team_tasks",
     "ops_team_updates",
     ...REMINDER_TOOLS,
+    ...RECURRING_TOOLS,
+    ...CHECKLIST_TOOLS,
   ],
   owner: [
     "ops_update_task",
@@ -276,6 +389,8 @@ const BY_ROLE = {
     "ops_team_tasks",
     "ops_team_updates",
     ...REMINDER_TOOLS,
+    ...RECURRING_TOOLS,
+    ...CHECKLIST_TOOLS,
   ],
 };
 
@@ -448,8 +563,9 @@ export async function executeOpsTool(name, input = {}, ctx) {
               assignee: p.staff.name,
               title: String(input.title || "").trim(),
               due: whenLabel(input.due),
+              checklist: input.checklist || undefined,
             },
-            note: "NOT created yet and nobody was messaged. Tell the manager exactly what you understood (who, what, when) and ask them to reply yes to confirm.",
+            note: "NOT created yet and nobody was messaged. Tell the manager exactly what you understood (who, what, when, and the checklist if any) and ask them to reply yes to confirm.",
           };
         }
         const { raw, task, duplicate } = await createTask(owner_user_id, {
@@ -469,15 +585,41 @@ export async function executeOpsTool(name, input = {}, ctx) {
             note: "This exact task was already given a moment ago, so nothing new was created and they were not messaged again.",
           };
         }
+
+        // Phase 2: optionally attach a checklist. If the name doesn't match
+        // one, the task is still assigned as normal (just without it) —
+        // this never blocks the assignment itself.
+        let checklistStep = null;
+        let checklistNote;
+        if (input.checklist) {
+          const c = await resolveChecklist(owner_user_id, input.checklist);
+          if (c.checklist) {
+            checklistStep = await startChecklistRun(owner_user_id, {
+              task_id: raw.task_id,
+              checklist: c.checklist,
+              staff_id: p.staff.staff_id,
+            });
+          } else {
+            checklistNote =
+              c.error ||
+              "That checklist wasn't found, so the task was assigned without it.";
+          }
+        }
+
         const from = actor.name || "your manager";
         // Full text inside the 24-hour window, the ops_task_assigned
-        // template outside it (so the person is always told).
+        // template outside it (so the person is always told). If the
+        // window is closed, the template goes out as usual but the first
+        // checklist step only shows once they next message in — WhatsApp
+        // templates can't carry it.
         const n = await notifyStaffMember(
           p.staff,
           `New task from ${from}:\n*${raw.title}*` +
             (raw.due_at ? `\nDue: ${dueLabel(raw.due_at)}` : "") +
             (raw.details ? `\n${raw.details}` : "") +
-            `\n\nReply *done* when it's finished, or tell me how it's going.`,
+            (checklistStep
+              ? `\n\nStep 1: ${checklistStep}\n\nReply *done* or *skip* for each step.`
+              : `\n\nReply *done* when it's finished, or tell me how it's going.`),
           {
             name: "ops_task_assigned",
             params: [
@@ -493,10 +635,82 @@ export async function executeOpsTool(name, input = {}, ctx) {
           assigned: true,
           task,
           assignee_notified: !!n.ok,
-          note: n.ok
-            ? undefined
-            : `${p.staff.name} could not be messaged right now. The task is saved and they will see it when they next message.`,
+          checklist_attached: checklistStep ? true : undefined,
+          note:
+            checklistNote ||
+            (n.ok
+              ? undefined
+              : `${p.staff.name} could not be messaged right now. The task is saved and they will see it when they next message.`),
         };
+      }
+
+      case "ops_create_recurring_task": {
+        const list = await listActiveStaff(owner_user_id);
+        const p = pickStaff(list, input.assignee);
+        if (p.error) return p;
+        const { recurring, duplicate } = await createRecurringTask(
+          owner_user_id,
+          {
+            title: input.title,
+            details: input.details,
+            assignee: p.staff,
+            createdBy: actor.staff_id || null,
+            priority: input.priority,
+            time: input.time,
+            days: input.days,
+          },
+        );
+        return {
+          recurring_task_created: true,
+          already_existed: duplicate || undefined,
+          recurring,
+        };
+      }
+
+      case "ops_list_recurring_tasks": {
+        let assignedTo = null;
+        if (input.assignee) {
+          const p = pickStaff(
+            await listActiveStaff(owner_user_id),
+            input.assignee,
+          );
+          if (p.error) return p;
+          assignedTo = p.staff.staff_id;
+        }
+        const recurring_tasks = await listRecurringTasks(owner_user_id, {
+          assignedTo,
+        });
+        return { recurring_tasks, count: recurring_tasks.length };
+      }
+
+      case "ops_pause_recurring_task": {
+        const r = await resolveRecurringTask(owner_user_id, input.recurring);
+        if (r.error) return r;
+        const status = input.action === "resume" ? "active" : "paused";
+        const recurring = await setRecurringStatus(
+          owner_user_id,
+          r.recurring,
+          status,
+        );
+        return { updated: true, recurring };
+      }
+
+      case "ops_create_checklist": {
+        const { checklist, replaced } = await createChecklist(owner_user_id, {
+          name: input.name,
+          steps: input.steps,
+          createdBy: actor.staff_id || null,
+        });
+        return {
+          checklist_saved: true,
+          replaced: replaced || undefined,
+          checklist,
+        };
+      }
+
+      case "ops_list_checklists": {
+        const checklists = await listChecklists(owner_user_id);
+        return { checklists, count: checklists.length };
       }
 
       case "ops_team_tasks": {

@@ -19,6 +19,10 @@ import {
 import { runOpsAssistant } from "../services/opsAiService.js";
 import { alertOwnerTeamPaused } from "../services/opsPausedService.js";
 import { fastReplyForTeam } from "../services/opsFastReplyService.js";
+import {
+  activeRunForStaff,
+  advanceChecklistRun,
+} from "../services/opsChecklistService.js";
 import { getOpsBalance } from "../services/opsBillingService.js";
 import {
   transcribeWhatsAppAudio,
@@ -44,6 +48,45 @@ const NO_RE = /^\s*(no|n|nope|no thanks|dont|don't|do not)\s*[.!]?\s*$/i;
 const RESET_RE = /^\s*(reset|new chat|start over|clear)\s*[.!]?\s*$/i;
 const STOP_RE =
   /^\s*(stop|leave|opt ?out|unsubscribe|remove me|leave team)\s*[.!]?\s*$/i;
+
+// Phase 2: a checklist step reply is always a BARE "done" or "skip" — never
+// with a number attached. That is what keeps it from ever colliding with
+// the existing "done 2" / "2 done" fast-reply command in
+// opsFastReplyService.js, whose regex always requires a digit.
+const CHECKLIST_DONE_RE =
+  /^\s*(done|ho gaya|ho gya|hogaya|hogya|ho gyi|ho gayi|complete|completed|finished|finish|khatam|kar diya|kr diya)\s*[.!]?\s*$/i;
+const CHECKLIST_SKIP_RE =
+  /^\s*(skip|skip this|skip it|chhod do|chod do|baad mein|later)\s*[.!]?\s*$/i;
+
+/**
+ * If this person has an active checklist run, a bare "done"/"skip" moves it
+ * to the next step — straight from the database, no AI, no credits. Returns
+ * null for everything else (including a stale/already-answered step), so
+ * the caller falls through to the normal fast-reply/AI path unchanged.
+ */
+async function checklistStepReply({ owner_user_id, staff, text }) {
+  const active = await activeRunForStaff(owner_user_id, staff.staff_id);
+  if (!active) return null;
+
+  let result;
+  if (CHECKLIST_DONE_RE.test(text)) result = "done";
+  else if (CHECKLIST_SKIP_RE.test(text)) result = "skip";
+  else return null; // anything else here is a normal chat message
+
+  const outcome = await advanceChecklistRun(active.run.run_id, {
+    stepIndex: active.run.step_index,
+    result,
+  });
+  if (!outcome) return null; // stale reply; let the normal path handle it
+
+  if (outcome.finished) {
+    return (
+      `Nice, that's the last step of *${active.checklist?.name || "the checklist"}* ` +
+      `for *${active.task?.title || "the task"}*. Reply *done* on the task itself when it's fully finished.`
+    );
+  }
+  return `Step ${outcome.step_number} of ${outcome.step_count}: ${outcome.next_step}\n\nReply *done* or *skip*.`;
+}
 
 function textOf(message) {
   if (message.type === "text") return message.text?.body?.trim() || "";
@@ -292,6 +335,28 @@ async function converse({
   // only the most recent lines go to the model.
   const history = freshHistory(stored);
 
+  // Phase 2: if this person has an active checklist run, a bare "done" or
+  // "skip" advances it, straight from the database — checked BEFORE the
+  // normal fast-reply/AI path, and only when there's an active run at all,
+  // so it never changes behaviour for anyone not using a checklist. Not for
+  // voice notes, same as the fast replies below.
+  const checklistReply = voice
+    ? null
+    : await checklistStepReply({ owner_user_id: link.user_id, staff, text });
+  if (checklistReply) {
+    console.log(
+      `[OpsChecklist] staff=${staff.staff_id} step reply answered without AI`,
+    );
+    await sendAssistantWhatsAppText(from, checklistReply);
+    const at = new Date().toISOString();
+    await saveSessionMessages(link.link_id, [
+      ...history,
+      { role: "user", content: text, wamid: wamid || null, at },
+      { role: "assistant", content: checklistReply, at },
+    ]);
+    return;
+  }
+
   // Simple typed words ("tasks", "done 2", "ho gaya 2") are answered from
   // the database without the AI: instant, and no credits. Not for voice
   // notes: those go through the AI, which shows "Heard: ..." first, asks for
@@ -306,7 +371,9 @@ async function converse({
         text,
       });
   if (fast) {
-    console.log(`[OpsFast] staff=${staff.staff_id} "${text.slice(0, 30)}" answered without AI`);
+    console.log(
+      `[OpsFast] staff=${staff.staff_id} "${text.slice(0, 30)}" answered without AI`,
+    );
     await sendAssistantWhatsAppText(from, fast);
     const at = new Date().toISOString();
     await saveSessionMessages(link.link_id, [
