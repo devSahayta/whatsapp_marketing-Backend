@@ -38,6 +38,7 @@ import {
 } from "../services/opsReminderService.js";
 import { getStaffById } from "../services/opsService.js";
 import { firstName, OPS_PAYLOAD } from "../services/opsNotifyService.js";
+import { taskHasPhoto } from "../services/opsPhotoStore.js";
 import * as taskService from "../services/opsTaskService.js";
 
 const TASK_REF = {
@@ -138,6 +139,11 @@ const DEFS = {
             "Optional deadline as ISO 8601 with the IST offset, e.g. 2026-12-04T17:00:00+05:30, or a date YYYY-MM-DD. Work it out from the current time given to you.",
         },
         priority: { type: "string", enum: PRIORITIES },
+        photo_required: {
+          type: "boolean",
+          description:
+            "true only when the giver asks for a photo as proof (e.g. 'send a photo when done', 'photo bhejna'). The person must then send a photo to finish it. Do not repeat the photo request in details.",
+        },
       },
       required: ["assignee", "title"],
     },
@@ -386,6 +392,21 @@ export async function executeOpsTool(name, input = {}, ctx) {
           onlyAssignedTo: actor.role === "staff" ? actor.staff_id : null,
         });
         if (r.error) return r;
+        // Photo proof: the person doing the task finishes it by sending the
+        // photo. (A manager or the owner closing someone else's task can do
+        // so without one.)
+        if (
+          status === "done" &&
+          r.task.proof_required &&
+          r.task.assigned_to === actor.staff_id &&
+          !(await taskHasPhoto(r.task.task_id))
+        ) {
+          return {
+            error: "photo_needed",
+            task: r.task.title,
+            note: "NOT marked done: this task needs a photo of the finished work. Ask them to send the photo here (one short line). Once the photo arrives the task is finished.",
+          };
+        }
         const { raw, task } = await setTaskStatus(
           owner_user_id,
           r.task,
@@ -448,6 +469,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
               assignee: p.staff.name,
               title: String(input.title || "").trim(),
               due: whenLabel(input.due),
+              photo_needed: input.photo_required ? true : undefined,
             },
             note: "NOT created yet and nobody was messaged. Tell the manager exactly what you understood (who, what, when) and ask them to reply yes to confirm.",
           };
@@ -459,6 +481,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
           createdBy: actor.staff_id || null,
           due: input.due,
           priority: input.priority,
+          proofRequired: input.photo_required === true,
         });
         if (duplicate) {
           // Already given a moment ago: do not create it or message them again.
@@ -477,13 +500,17 @@ export async function executeOpsTool(name, input = {}, ctx) {
           `New task from ${from}:\n*${raw.title}*` +
             (raw.due_at ? `\nDue: ${dueLabel(raw.due_at)}` : "") +
             (raw.details ? `\n${raw.details}` : "") +
-            `\n\nReply *done* when it's finished, or tell me how it's going.`,
+            (raw.proof_required
+              ? `\n\nPhoto needed: when it's finished, send a photo of the work here.`
+              : `\n\nReply *done* when it's finished, or tell me how it's going.`),
           {
             name: "ops_task_assigned",
             params: [
               firstName(p.staff.name),
               from,
-              raw.title,
+              raw.proof_required
+                ? `${raw.title} (send a photo here when it is done)`
+                : raw.title,
               raw.due_at ? dueLabel(raw.due_at) : "no fixed deadline",
             ],
             payloads: [OPS_PAYLOAD.GOT_IT, OPS_PAYLOAD.SHOW_TASKS],

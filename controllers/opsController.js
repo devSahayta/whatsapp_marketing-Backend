@@ -21,6 +21,10 @@ import {
 } from "../services/opsService.js";
 import { isAssistantConfigured } from "../services/samvaadikWaService.js";
 import { listTasksForDashboard } from "../services/opsDashboardService.js";
+import { listTaskPhotos, deletePhoto } from "../services/opsPhotoStore.js";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function fail(res, err, label) {
   if (err?.status) {
@@ -183,5 +187,35 @@ export const getTasks = async (req, res) => {
     return res.json({ success: true, ...result });
   } catch (err) {
     return fail(res, err, "getTasks");
+  }
+};
+
+// Photo proof for one task (links work for 10 minutes).
+export const getTaskPhotos = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    const { task_id } = req.params;
+    if (!UUID_RE.test(task_id || "")) {
+      return res.status(400).json({ success: false, error: "Invalid task." });
+    }
+    const photos = await listTaskPhotos(req.user.user_id, task_id);
+    return res.json({ success: true, photos });
+  } catch (err) {
+    return fail(res, err, "getTaskPhotos");
+  }
+};
+
+// The owner deletes a photo (privacy).
+export const removeTaskPhoto = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    const { photo_id } = req.params;
+    if (!UUID_RE.test(photo_id || "")) {
+      return res.status(400).json({ success: false, error: "Invalid photo." });
+    }
+    const result = await deletePhoto(req.user.user_id, photo_id);
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return fail(res, err, "removeTaskPhoto");
   }
 };

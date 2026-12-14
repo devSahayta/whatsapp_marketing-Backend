@@ -13,6 +13,8 @@ import {
   getScheduleSettings,
   updateScheduleSettings,
   getTasks,
+  getTaskPhotos,
+  removeTaskPhoto,
 } from "../controllers/opsController.js";
 import {
   runOpsReminders,
@@ -38,5 +40,7 @@ router.post("/staff/:staff_id/invite", ...auth, resendInvite);
 router.delete("/staff/:staff_id", ...auth, deleteStaff);
 
 router.get("/tasks", ...auth, getTasks);
+router.get("/tasks/:task_id/photos", ...auth, getTaskPhotos);
+router.delete("/photos/:photo_id", ...auth, removeTaskPhoto);
 
 export default router;

@@ -20,6 +20,7 @@
 import { supabase } from "../config/supabase.js";
 import { isOpsKilled } from "./opsSettingsService.js";
 import { getBusinessName } from "./opsService.js";
+import { taskHasPhoto } from "./opsPhotoStore.js";
 import {
   OpsInputError,
   dueLabel,
@@ -605,6 +606,10 @@ export async function markDoneFromButton(owner_user_id, staff, taskId) {
   });
   if (r.error || !r.task) return { error: "not found" };
   if (!taskIsOpen(r.task)) return { already: true, task: r.task };
+  // Photo proof: a task that needs a photo is finished by sending the photo.
+  if (r.task.proof_required && !(await taskHasPhoto(r.task.task_id))) {
+    return { needs_photo: true, task: r.task };
+  }
   const { data, error } = await supabase
     .from("ops_tasks")
     .update({

@@ -20,7 +20,12 @@
 import { listTasks } from "./opsTaskService.js";
 import { markDoneFromButton } from "./opsReminderService.js";
 import { summaryData } from "./opsDigestService.js";
-import { myTasksText, teamTasksText, timezoneOf } from "./opsButtonService.js";
+import {
+  myTasksText,
+  teamTasksText,
+  timezoneOf,
+  needsPhotoText,
+} from "./opsButtonService.js";
 
 const MY_TASKS = new Set([
   "task", "tasks", "my task", "my tasks", "show my tasks", "show tasks",
@@ -151,6 +156,7 @@ export async function fastReplyForTeam({ owner_user_id, staff, role, history, te
   const r = await markDoneFromButton(owner_user_id, staff, matches[0].task_id);
   if (r.error) return null;
   if (r.already) return `*${r.task.title}* is already closed. Nothing more to do.`;
+  if (r.needs_photo) return needsPhotoText(r.task.title);
   return (
     `Marked *${r.task.title}* as done.` +
     (r.creator_notified ? " Whoever gave it has been told." : "")

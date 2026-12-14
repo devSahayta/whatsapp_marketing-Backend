@@ -14,7 +14,8 @@ const DETAILS_MAX = 300;
 function line(t) {
   const due = t.due ? ` — due ${t.due}` : "";
   const state = t.status === "in_progress" ? " (in progress)" : "";
-  return `${t.title}${due}${state}`;
+  const photo = t.photo_needed ? " (photo needed)" : "";
+  return `${t.title}${due}${state}${photo}`;
 }
 
 /** One of the person's OWN tasks, with who gave it and what it asks for. */

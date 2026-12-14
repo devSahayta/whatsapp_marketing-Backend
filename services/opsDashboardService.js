@@ -14,6 +14,7 @@
 
 import { supabase } from "../config/supabase.js";
 import { safeTz, localNow, dayStartUtc } from "./opsDigestService.js";
+import { photoCounts } from "./opsPhotoStore.js";
 
 const PAGE_SIZE = 25;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -70,7 +71,7 @@ export async function listTasksForDashboard(
   let q = supabase
     .from("ops_tasks")
     .select(
-      "task_id, title, details, status, priority, assigned_to, created_by, due_at, completed_at, created_at",
+      "task_id, title, details, status, priority, assigned_to, created_by, due_at, completed_at, created_at, proof_required",
       { count: "exact" },
     )
     .eq("owner_user_id", owner_user_id);
@@ -115,6 +116,10 @@ export async function listTasksForDashboard(
   const hasTasks = new Set((assignedRes.data || []).map((r) => r.assigned_to));
 
   const people = new Map((staffRes.data || []).map((s) => [s.staff_id, s]));
+  const photos = await photoCounts(
+    owner_user_id,
+    (data || []).map((t) => t.task_id),
+  );
   const tasks = (data || []).map((t) => {
     const who = people.get(t.assigned_to);
     const by = t.created_by ? people.get(t.created_by) : null;
@@ -133,6 +138,8 @@ export async function listTasksForDashboard(
       created_at: t.created_at,
       overdue:
         OPEN.includes(t.status) && !!t.due_at && new Date(t.due_at) < now,
+      proof_required: !!t.proof_required,
+      photo_count: photos.get(t.task_id) || 0,
     };
   });
 

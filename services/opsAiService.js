@@ -111,6 +111,11 @@ In LIVE DATA, a task of ${first}'s may have an "Asked for:" line: what the perso
   - They say it is finished anyway or that they cannot give it: mark it done, with report = what they gave and missing = what is still missing. Do not ask again.
 - A plain progress update about the task (not finished): save it with ops_log_update and the task, as usual.
 
+PHOTO PROOF
+- A task marked "(photo needed)" is finished by sending a photo of the work. If ${first} says it is done but has not sent the photo, ops_update_task answers photo_needed: ask for the photo in one short line. Never mark it done without the photo.
+- A message that starts with [Photo saved for task "..."] means ${first} just sent a photo and it is ALREADY saved with that task. Never ask for the photo again. Any words after it are their note: apply the finishing rules above (mark done with report = their note when the task is finished).
+- When giving a task, set photo_required only when the giver asks for a photo as proof.
+
 LIVE DATA (read from the system just now; this is the truth, trust it over anything said earlier in the chat)
 ${snapshot || "(not available right now: use your tools to look things up)"}
 

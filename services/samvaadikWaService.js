@@ -776,9 +776,20 @@ export async function sendAssistantTextStrict(to, text) {
 export async function sendAssistantTemplate(
   to,
   name,
-  { bodyParams = [], buttonPayloads = [], language = "en" } = {},
+  {
+    bodyParams = [],
+    buttonPayloads = [],
+    language = "en",
+    headerImageId = null, // a Meta media id, for templates with an IMAGE header
+  } = {},
 ) {
   const components = [];
+  if (headerImageId) {
+    components.push({
+      type: "header",
+      parameters: [{ type: "image", image: { id: String(headerImageId) } }],
+    });
+  }
   if (bodyParams.length) {
     components.push({
       type: "body",
@@ -796,8 +807,17 @@ export async function sendAssistantTemplate(
   });
 
   if (isDryRun()) {
-    const text = `[template ${name}] ${bodyParams.join(" | ")}`;
-    dryRunOutbox.push({ to, text, template: name, bodyParams, buttonPayloads });
+    const text =
+      `[template ${name}]${headerImageId ? ` [image ${headerImageId}]` : ""} ` +
+      bodyParams.join(" | ");
+    dryRunOutbox.push({
+      to,
+      text,
+      template: name,
+      bodyParams,
+      buttonPayloads,
+      headerImageId,
+    });
     console.log(`[DRY RUN] template to ${to}: ${text}\n`);
     return { ok: true, wamid: null };
   }
@@ -832,6 +852,82 @@ export async function sendAssistantTemplate(
       e?.message || err.message,
       e?.error_data?.details || "",
     );
+    return { ok: false, error: e?.message || err.message, code: e?.code };
+  }
+}
+
+/**
+ * Uploads an image to Meta from the ASSISTANT number, so it can be sent by id
+ * (an image message, or a template's image header). Meta keeps it 30 days.
+ * Returns { ok, mediaId } or { ok:false, error }. Never throws.
+ */
+export async function uploadAssistantMedia(buffer, mimeType, fileName = "photo") {
+  if (isDryRun()) return { ok: true, mediaId: `dry-run-media-${Date.now()}` };
+  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
+  const token = process.env.ASSISTANT_WA_TOKEN;
+  if (!phoneNumberId || !token) {
+    return { ok: false, error: "assistant number not configured" };
+  }
+  try {
+    const form = new FormData();
+    form.append("messaging_product", "whatsapp");
+    form.append("type", mimeType);
+    form.append("file", new Blob([buffer], { type: mimeType }), fileName);
+    const res = await fetch(`${GRAPH_BASE}/${phoneNumberId}/media`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.id) {
+      return { ok: false, error: data?.error?.message || `upload ${res.status}` };
+    }
+    return { ok: true, mediaId: data.id };
+  } catch (err) {
+    console.warn("[SamvaadikWA] media upload failed:", err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
+/**
+ * Sends an image (already uploaded to Meta) with a caption from the
+ * ASSISTANT number. Only works inside the 24-hour window, like text.
+ * Never throws. Returns { ok, wamid } or { ok:false, error, code }.
+ */
+export async function sendAssistantImage(to, mediaId, caption = "") {
+  const text = String(caption || "").trim().slice(0, 1024);
+  if (isDryRun()) {
+    dryRunOutbox.push({ to, text: `[image ${mediaId}] ${text}`, image: mediaId });
+    console.log(`[DRY RUN] image to ${to}: [${mediaId}] ${text}\n`);
+    return { ok: true };
+  }
+  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
+  const token = process.env.ASSISTANT_WA_TOKEN;
+  if (!phoneNumberId || !token) {
+    return { ok: false, error: "assistant number not configured" };
+  }
+  try {
+    const res = await axios.post(
+      `${GRAPH_BASE}/${phoneNumberId}/messages`,
+      {
+        messaging_product: "whatsapp",
+        to,
+        type: "image",
+        image: { id: String(mediaId), ...(text ? { caption: text } : {}) },
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        timeout: 15000,
+      },
+    );
+    return { ok: true, wamid: res.data?.messages?.[0]?.id || null };
+  } catch (err) {
+    const e = err.response?.data?.error;
+    console.warn("[SamvaadikWA] image send failed:", e?.code, e?.message || err.message);
     return { ok: false, error: e?.message || err.message, code: e?.code };
   }
 }

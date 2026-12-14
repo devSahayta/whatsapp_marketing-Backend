@@ -16,6 +16,7 @@ import {
   firstName,
   OPS_PAYLOAD,
 } from "./opsNotifyService.js";
+import { latestPhotoForTask, metaMediaIdForPhoto } from "./opsPhotoStore.js";
 
 export const TASK_STATUSES = ["open", "in_progress", "done", "cancelled"];
 export const PRIORITIES = ["low", "normal", "high"];
@@ -164,12 +165,13 @@ function shapeTask(t, names) {
     assigned_to: names.get(t.assigned_to) || "someone",
     given_by: t.created_by ? names.get(t.created_by) || "someone" : "the owner",
     due: dueLabel(t.due_at) || undefined,
+    photo_needed: t.proof_required ? true : undefined,
   };
 }
 
 export async function createTask(
   owner_user_id,
-  { title, details, assignee, createdBy = null, due, priority },
+  { title, details, assignee, createdBy = null, due, priority, proofRequired = false },
 ) {
   const cleanTitle = String(title || "")
     .replace(/\s+/g, " ")
@@ -206,6 +208,7 @@ export async function createTask(
       created_by: createdBy,
       priority: PRIORITIES.includes(priority) ? priority : "normal",
       due_at,
+      proof_required: !!proofRequired,
     })
     .select("*")
     .single();
@@ -314,7 +317,7 @@ export async function setTaskStatus(owner_user_id, task, status) {
 
 export async function addUpdate(
   owner_user_id,
-  { staff_id, text, kind = "update", task_id = null },
+  { staff_id, text, kind = "update", task_id = null, source = "text" },
 ) {
   const body = String(text || "")
     .trim()
@@ -343,7 +346,7 @@ export async function addUpdate(
         ? kind
         : "update",
       body,
-      source: "text",
+      source: ["text", "voice", "photo"].includes(source) ? source : "text",
     })
     .select("update_id, kind, created_at")
     .single();
@@ -430,22 +433,54 @@ export async function waIdsForOwner(owner_user_id) {
  * Tell whoever created a task that it is done (best effort).
  * Inside their 24-hour window they get `text`. Outside it, when `done` is
  * given ({ doer, report, missing }), the ops_task_done template is sent.
+ *
+ * Photo proof: if the task has a photo, it goes with the message (an image
+ * with `text` as the caption, or the ops_task_done_photo template with the
+ * photo as its header). If the photo can't be prepared, the normal message
+ * is sent and says the photo is on the Tasks tab.
  */
 export async function notifyTaskCreator(owner_user_id, rawTask, text, done = null) {
-  const template = (name) =>
-    done
-      ? {
-          name: "ops_task_done",
-          params: [
-            firstName(name),
-            done.doer || "A team member",
-            rawTask.title,
-            done.report || "no details given",
-            done.missing || "nothing",
-          ],
-          payloads: [OPS_PAYLOAD.TEAM_TASKS],
-        }
-      : null;
+  let image = null;
+  if (done) {
+    try {
+      const photo = await latestPhotoForTask(rawTask.task_id);
+      if (photo) {
+        image = await metaMediaIdForPhoto(photo);
+        if (!image) text += "\nThe photo is on the Tasks tab of your dashboard.";
+      }
+    } catch (err) {
+      console.error("[OpsTasks] photo for creator failed:", err.message);
+    }
+  }
+  const template = (name) => {
+    if (!done) return null;
+    if (image) {
+      return {
+        name: "ops_task_done_photo",
+        params: [
+          firstName(name),
+          done.doer || "A team member",
+          rawTask.title,
+          [done.report, done.missing && `still missing: ${done.missing}`]
+            .filter(Boolean)
+            .join(". ") || "no note",
+        ],
+        payloads: [OPS_PAYLOAD.TEAM_TASKS],
+        headerImageId: image,
+      };
+    }
+    return {
+      name: "ops_task_done",
+      params: [
+        firstName(name),
+        done.doer || "A team member",
+        rawTask.title,
+        done.report || "no details given",
+        done.missing || "nothing",
+      ],
+      payloads: [OPS_PAYLOAD.TEAM_TASKS],
+    };
+  };
   try {
     if (rawTask.created_by) {
       const { data } = await supabase
@@ -454,7 +489,7 @@ export async function notifyTaskCreator(owner_user_id, rawTask, text, done = nul
         .eq("staff_id", rawTask.created_by)
         .maybeSingle();
       if (data && data.status === "active") {
-        return await notifyStaffMember(data, text, template(data.name));
+        return await reachStaff(data, { text, template: template(data.name), image });
       }
       return { ok: false, error: "creator not active" };
     }
@@ -463,7 +498,11 @@ export async function notifyTaskCreator(owner_user_id, rawTask, text, done = nul
       .select("name")
       .eq("user_id", owner_user_id)
       .maybeSingle();
-    return await reachOwner(owner_user_id, { text, template: template(owner?.name) });
+    return await reachOwner(owner_user_id, {
+      text,
+      template: template(owner?.name),
+      image,
+    });
   } catch (err) {
     console.error("[OpsTasks] notifyTaskCreator failed:", err);
     return { ok: false, error: err.message };

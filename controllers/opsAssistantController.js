@@ -19,6 +19,12 @@ import {
 import { runOpsAssistant } from "../services/opsAiService.js";
 import { alertOwnerTeamPaused } from "../services/opsPausedService.js";
 import { fastReplyForTeam } from "../services/opsFastReplyService.js";
+import {
+  imageOf,
+  handleTeamPhoto,
+  resolvePendingPhoto,
+  photoChatLine,
+} from "../services/opsPhotoService.js";
 import { getOpsBalance } from "../services/opsBillingService.js";
 import {
   transcribeWhatsAppAudio,
@@ -57,7 +63,7 @@ function textOf(message) {
       ""
     );
   }
-  return null; // audio, image, document, ... (not supported yet)
+  return null; // audio, image, document, ... (handled separately or not supported)
 }
 
 export function consentMessage(name, businessName) {
@@ -164,12 +170,14 @@ export async function handleTeamMemberMessage(link, from, message) {
 
   const business = await getBusinessName(link.user_id);
   const isVoice = message.type === "audio";
-  const text = isVoice ? "" : textOf(message); // a voice note is read further below
+  const image = imageOf(message); // photo proof (Phase 3 of the next plan)
+  // A voice note and a photo are read further below.
+  const text = isVoice || image ? "" : textOf(message);
 
   if (text === null) {
     await sendAssistantWhatsAppText(
       from,
-      "I can read text and voice notes here. Could you send that as text or a voice note?",
+      "I can read text, voice notes and photos here. Could you send that as text or a voice note?",
     );
     return;
   }
@@ -253,6 +261,19 @@ export async function handleTeamMemberMessage(link, from, message) {
     await handleVoiceNote(link, from, message, staff, business);
     return;
   }
+  if (image) {
+    await handlePhoto(link, from, message, staff, business);
+    return;
+  }
+
+  // The answer to "Which task is this photo for?" ("2"): no AI.
+  if (text) {
+    const picked = await resolvePendingPhoto({ link, staff, text });
+    if (picked) {
+      await finishPhotoTurn({ link, from, staff, business, result: picked, userLine: text, wamid: message.id });
+      return;
+    }
+  }
   if (!text) {
     await sendAssistantWhatsAppText(from, "Could you say that again as text?");
     return;
@@ -286,6 +307,7 @@ async function converse({
   text,
   wamid,
   voice = null,
+  skipFast = false,
 }) {
   // A chat that has been quiet for hours starts fresh (old lines only cause
   // confusion; LIVE DATA gives the assistant what it needs). Within a chat,
@@ -296,7 +318,7 @@ async function converse({
   // the database without the AI: instant, and no credits. Not for voice
   // notes: those go through the AI, which shows "Heard: ..." first, asks for
   // a "yes" when needed, and charges the speech-to-text.
-  const fast = voice
+  const fast = voice || skipFast
     ? null
     : await fastReplyForTeam({
         owner_user_id: link.user_id,
@@ -370,6 +392,57 @@ async function converse({
       },
     ]);
   }
+}
+
+/** A photo from an active team member: photo proof for one of their tasks. */
+async function handlePhoto(link, from, message, staff, business) {
+  const stored = await getSessionMessages(link.link_id);
+  if (message.id && stored.some((m) => m.wamid === message.id)) return;
+  let result;
+  try {
+    result = await handleTeamPhoto({ link, staff, message });
+  } catch (err) {
+    console.error("[OpsPhoto] photo failed:", err);
+    result = { reply: "Sorry, I couldn't save that photo. Please send it again." };
+  }
+  await finishPhotoTurn({
+    link,
+    from,
+    staff,
+    business,
+    result,
+    userLine: photoChatLine(imageOf(message)?.caption),
+    wamid: message.id,
+  });
+}
+
+/**
+ * Sends the outcome of a photo step: a fixed reply (no AI), or a turn with
+ * the AI when there is a note to read or instructions to check.
+ */
+async function finishPhotoTurn({ link, from, staff, business, result, userLine, wamid }) {
+  if (!result || result.ignore) return;
+  const stored = await getSessionMessages(link.link_id);
+  if (result.aiText) {
+    await converse({
+      link,
+      from,
+      staff,
+      business,
+      stored,
+      text: result.aiText,
+      wamid,
+      skipFast: true,
+    });
+    return;
+  }
+  await sendAssistantWhatsAppText(from, result.reply);
+  const at = new Date().toISOString();
+  await saveSessionMessages(link.link_id, [
+    ...freshHistory(stored),
+    { role: "user", content: userLine, wamid: wamid || null, at },
+    { role: "assistant", content: result.reply, at },
+  ]);
 }
 
 /** A voice note from an active team member: transcribe, then talk like text. */

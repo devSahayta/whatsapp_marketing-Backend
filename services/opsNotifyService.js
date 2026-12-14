@@ -22,6 +22,7 @@ import { supabase } from "../config/supabase.js";
 import {
   sendAssistantTextStrict,
   sendAssistantTemplate,
+  sendAssistantImage,
   getSessionMessages,
   saveSessionMessages,
   normalizeWaId,
@@ -74,6 +75,11 @@ export const OPS_TEMPLATES = {
   ops_task_done: {
     text: ([name, who, title, reply, missing]) =>
       `Hi ${name}, ${who} has finished the task: ${title}. Their reply: ${reply}. Still missing: ${missing}. Tap below to see your team's tasks.`,
+  },
+  // Same, when the task needed a photo: the photo is the template's header.
+  ops_task_done_photo: {
+    text: ([name, who, title, note]) =>
+      `[photo] Hi ${name}, ${who} has finished the task: ${title} and sent this photo as proof. Their note: ${note}. Tap below to see your team's tasks.`,
   },
   ops_task_escalation: {
     text: ([name, who, title, due]) =>
@@ -134,12 +140,14 @@ async function rememberSent(link_id, text) {
  *
  *   text     : the full message (used when the window is open). Optional:
  *              without it only the template is sent.
- *   template : { name, params: [...], payloads: [...] }. Optional: without it
- *              nothing is sent when the window is closed.
+ *   template : { name, params: [...], payloads: [...], headerImageId? }.
+ *              Optional: without it nothing is sent when the window is closed.
+ *   image    : a Meta media id. With the window open the image is sent with
+ *              `text` as its caption (instead of a plain text message).
  *
  * Returns { ok, via: "text"|"template", wamid } or { ok:false, error }.
  */
-export async function reachNumber(rawWaId, { text, template } = {}) {
+export async function reachNumber(rawWaId, { text, template, image } = {}) {
   const wa_id = normalizeWaId(rawWaId);
   if (!wa_id) return { ok: false, error: "no phone number" };
   try {
@@ -147,10 +155,12 @@ export async function reachNumber(rawWaId, { text, template } = {}) {
     if (!link) return { ok: false, error: "not connected on WhatsApp" };
 
     if (text && isWindowOpen(link.last_inbound_at)) {
-      const r = await sendAssistantTextStrict(wa_id, text);
+      const r = image
+        ? await sendAssistantImage(wa_id, image, text)
+        : await sendAssistantTextStrict(wa_id, text);
       if (r.ok) {
-        await rememberSent(link.link_id, text);
-        return { ok: true, via: "text", wamid: r.wamid || null };
+        await rememberSent(link.link_id, image ? `[photo] ${text}` : text);
+        return { ok: true, via: image ? "image" : "text", wamid: r.wamid || null };
       }
       if (!template) return { ok: false, error: r.error, code: r.code };
       // fall through to the template
@@ -171,6 +181,7 @@ export async function reachNumber(rawWaId, { text, template } = {}) {
       bodyParams: params,
       buttonPayloads: template.payloads || [],
       language: TEMPLATE_LANG,
+      headerImageId: template.headerImageId || null,
     });
     if (!r.ok) return { ok: false, error: r.error, code: r.code };
     if (def) await rememberSent(link.link_id, def.text(params));

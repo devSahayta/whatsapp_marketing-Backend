@@ -36,6 +36,11 @@ export function buttonLabelOf(message) {
   );
 }
 
+/** Reply when someone says "done" on a task that needs a photo first. */
+export function needsPhotoText(title) {
+  return `*${title}* needs a photo. Please send a photo of the finished work here, and I'll mark it done.`;
+}
+
 function line(t, i, withPerson = false) {
   const due = t.due
     ? t.due.startsWith("overdue")
@@ -43,8 +48,9 @@ function line(t, i, withPerson = false) {
       : ` - due ${t.due}`
     : "";
   const state = t.status === "in_progress" ? " (in progress)" : "";
+  const photo = t.photo_needed ? " - photo needed" : "";
   const who = withPerson ? `${t.assigned_to} - ` : "";
-  return `${i + 1}. ${who}*${t.title}*${due}${state}`;
+  return `${i + 1}. ${who}*${t.title}*${due}${state}${photo}`;
 }
 
 export async function myTasksText(owner_user_id, staff) {
@@ -108,6 +114,7 @@ export async function handleOpsButton({ role, owner_user_id, staff, business, pa
       const r = await markDoneFromButton(owner_user_id, staff, arg);
       if (r.error) return "I couldn't find that task any more. Send *my tasks* to see what's open.";
       if (r.already) return `*${r.task.title}* is already closed. Nothing more to do.`;
+      if (r.needs_photo) return needsPhotoText(r.task.title);
       return (
         `Marked *${r.task.title}* as done.` +
         (r.creator_notified ? " Whoever gave it has been told." : "")
