@@ -217,6 +217,16 @@ export async function removeStaffMember(staff_id, owner_user_id = null) {
     .update({ status: "removed", updated_at: now })
     .eq("staff_id", staff_id);
 
+  // Phase 4: free their BSUID, so the same person can be added again later.
+  await supabase
+    .from("ops_staff")
+    .update({ bsuid: null })
+    .eq("staff_id", staff_id);
+  await supabase
+    .from("samvaadik_wa_links")
+    .update({ bsuid: null })
+    .eq("staff_id", staff_id);
+
   const { data: links } = await supabase
     .from("samvaadik_wa_links")
     .update({ status: "unlinked", unlinked_at: now })

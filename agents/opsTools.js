@@ -39,6 +39,14 @@ import {
 import { getStaffById } from "../services/opsService.js";
 import { firstName, OPS_PAYLOAD } from "../services/opsNotifyService.js";
 import { taskHasPhoto } from "../services/opsPhotoStore.js";
+import {
+  findOpenTask,
+  assigneeName,
+  reassignTask,
+  rescheduleTask,
+  cancelTask,
+} from "../services/opsTaskChangeService.js";
+import { weeklyData, weeklyText } from "../services/opsWeeklyReportService.js";
 import * as taskService from "../services/opsTaskService.js";
 import {
   createRecurringTask,
@@ -163,6 +171,92 @@ const DEFS = {
         },
       },
       required: ["assignee", "title"],
+    },
+  },
+  ops_reassign_task: {
+    name: "ops_reassign_task",
+    description:
+      "Move an open task from one team member to another (e.g. 'Ravi ka kaam Thivagar ko de do'). Both people are told. Do not create a new task for this.",
+    input_schema: {
+      type: "object",
+      properties: {
+        task: {
+          ...TASK_REF,
+          description:
+            "The task: a few words of its title, or its task_id. Leave empty only if from_person has exactly one open task.",
+        },
+        from_person: {
+          type: "string",
+          description: "Optional: the name of the person who has the task now.",
+        },
+        to_person: {
+          type: "string",
+          description: "The name of the person who should do it instead.",
+        },
+      },
+      required: ["to_person"],
+    },
+  },
+  ops_reschedule_task: {
+    name: "ops_reschedule_task",
+    description:
+      "Change the due date or time of an open task (e.g. 'push the stock count to Friday 11 am'). The person doing it is told. Do not cancel and recreate the task for this.",
+    input_schema: {
+      type: "object",
+      properties: {
+        task: {
+          ...TASK_REF,
+          description:
+            "The task: a few words of its title, or its task_id. Leave empty only if person has exactly one open task.",
+        },
+        person: {
+          type: "string",
+          description: "Optional: the name of the person who has the task.",
+        },
+        due: {
+          type: "string",
+          description:
+            "The new deadline as ISO 8601 with the IST offset, e.g. 2026-12-18T11:00:00+05:30, or a date YYYY-MM-DD. Work it out from the current time given to you.",
+        },
+      },
+      required: ["due"],
+    },
+  },
+  ops_cancel_task: {
+    name: "ops_cancel_task",
+    description:
+      "Cancel an open task that is no longer needed. The person doing it is told.",
+    input_schema: {
+      type: "object",
+      properties: {
+        task: {
+          ...TASK_REF,
+          description:
+            "The task: a few words of its title, or its task_id. Leave empty only if person has exactly one open task.",
+        },
+        person: {
+          type: "string",
+          description: "Optional: the name of the person who has the task.",
+        },
+      },
+      required: [],
+    },
+  },
+  ops_weekly_report: {
+    name: "ops_weekly_report",
+    description:
+      "How the team did in a week: tasks done, done late, pending and on-time rate for each person. Use it for 'how was this week', 'is hafte kaisa raha', 'weekly report'. Read-only.",
+    input_schema: {
+      type: "object",
+      properties: {
+        week: {
+          type: "string",
+          enum: ["this", "last"],
+          description:
+            "this = Monday up to today (default), last = the previous Monday to Sunday.",
+        },
+      },
+      required: [],
     },
   },
   ops_create_recurring_task: {
@@ -369,6 +463,14 @@ const RECURRING_TOOLS = [
 ];
 const CHECKLIST_TOOLS = ["ops_create_checklist", "ops_list_checklists"];
 
+// Phase 4: fixing tasks after they were given, and the weekly numbers.
+const MANAGE_TOOLS = [
+  "ops_reassign_task",
+  "ops_reschedule_task",
+  "ops_cancel_task",
+  "ops_weekly_report",
+];
+
 const BY_ROLE = {
   staff: [
     "ops_my_tasks",
@@ -384,6 +486,7 @@ const BY_ROLE = {
     "ops_assign_task",
     "ops_team_tasks",
     "ops_team_updates",
+    ...MANAGE_TOOLS,
     ...REMINDER_TOOLS,
     ...RECURRING_TOOLS,
     ...CHECKLIST_TOOLS,
@@ -394,6 +497,7 @@ const BY_ROLE = {
     "ops_assign_task",
     "ops_team_tasks",
     "ops_team_updates",
+    ...MANAGE_TOOLS,
     ...REMINDER_TOOLS,
     ...RECURRING_TOOLS,
     ...CHECKLIST_TOOLS,
@@ -507,6 +611,15 @@ export async function executeOpsTool(name, input = {}, ctx) {
           onlyAssignedTo: actor.role === "staff" ? actor.staff_id : null,
         });
         if (r.error) return r;
+        // Cancelling always goes through the one path that confirms on voice,
+        // records who cancelled and tells the person doing it.
+        if (status === "cancelled") {
+          return executeOpsTool(
+            "ops_cancel_task",
+            { task: r.task.task_id },
+            ctx,
+          );
+        }
         // Photo proof: the person doing the task finishes it by sending the
         // photo. (A manager or the owner closing someone else's task can do
         // so without one.)
@@ -646,8 +759,8 @@ export async function executeOpsTool(name, input = {}, ctx) {
                   ? ` When the whole task is finished, send a photo of the work here.`
                   : "")
               : raw.proof_required
-              ? `\n\nPhoto needed: when it's finished, send a photo of the work here.`
-              : `\n\nReply *done* when it's finished, or tell me how it's going.`),
+                ? `\n\nPhoto needed: when it's finished, send a photo of the work here.`
+                : `\n\nReply *done* when it's finished, or tell me how it's going.`),
           {
             name: "ops_task_assigned",
             params: [
@@ -672,6 +785,104 @@ export async function executeOpsTool(name, input = {}, ctx) {
               ? undefined
               : `${p.staff.name} could not be messaged right now. The task is saved and they will see it when they next message.`),
         };
+      }
+
+      case "ops_reassign_task": {
+        const list = await listActiveStaff(owner_user_id);
+        const to = pickStaff(list, input.to_person);
+        if (to.error) return to;
+        let from = null;
+        if (input.from_person) {
+          const p = pickStaff(list, input.from_person);
+          if (p.error) return p;
+          from = p.staff;
+        }
+        const r = await findOpenTask(owner_user_id, input.task, from);
+        if (r.error) return r;
+        if (ctx.viaVoice) {
+          return {
+            confirmation_required: true,
+            summary: {
+              task: r.task.title,
+              due: dueLabel(r.task.due_at) || "no deadline",
+              now_with: await assigneeName(owner_user_id, r.task),
+              move_to: to.staff.name,
+            },
+            note: "NOT moved yet and nobody was messaged. Tell them exactly what you understood (which task, who has it now, who gets it) and ask them to reply yes to confirm.",
+          };
+        }
+        const res = await reassignTask(owner_user_id, {
+          task: r.task,
+          to: to.staff,
+          actor,
+        });
+        return { reassigned: true, ...res };
+      }
+
+      case "ops_reschedule_task": {
+        let person = null;
+        if (input.person) {
+          const p = pickStaff(
+            await listActiveStaff(owner_user_id),
+            input.person,
+          );
+          if (p.error) return p;
+          person = p.staff;
+        }
+        const r = await findOpenTask(owner_user_id, input.task, person);
+        if (r.error) return r;
+        if (ctx.viaVoice) {
+          return {
+            confirmation_required: true,
+            summary: {
+              task: r.task.title,
+              with: await assigneeName(owner_user_id, r.task),
+              due_now: dueLabel(r.task.due_at) || "no deadline",
+              new_due: whenLabel(input.due),
+            },
+            note: "NOT changed yet and nobody was messaged. Tell them exactly what you understood (which task, the new day and time) and ask them to reply yes to confirm.",
+          };
+        }
+        const res = await rescheduleTask(owner_user_id, {
+          task: r.task,
+          due: input.due,
+          actor,
+        });
+        return { rescheduled: true, ...res };
+      }
+
+      case "ops_cancel_task": {
+        let person = null;
+        if (input.person) {
+          const p = pickStaff(
+            await listActiveStaff(owner_user_id),
+            input.person,
+          );
+          if (p.error) return p;
+          person = p.staff;
+        }
+        const r = await findOpenTask(owner_user_id, input.task, person);
+        if (r.error) return r;
+        if (ctx.viaVoice) {
+          return {
+            confirmation_required: true,
+            summary: {
+              task: r.task.title,
+              with: await assigneeName(owner_user_id, r.task),
+              due: dueLabel(r.task.due_at) || "no deadline",
+            },
+            note: "NOT cancelled yet and nobody was messaged. Tell them which task you will cancel and whose it is, and ask them to reply yes to confirm.",
+          };
+        }
+        const res = await cancelTask(owner_user_id, { task: r.task, actor });
+        return { cancelled: true, ...res };
+      }
+
+      case "ops_weekly_report": {
+        const d = await weeklyData(owner_user_id, {
+          period: input.week === "last" ? "last" : "this",
+        });
+        return { report: weeklyText(d) };
       }
 
       case "ops_create_recurring_task": {

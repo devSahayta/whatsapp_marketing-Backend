@@ -34,9 +34,24 @@ const RECENT_UPDATE_MS = 2 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const KINDS = [
-  { kind: "morning", time: "morning_time", on: "morning_enabled", last: "last_morning_on" },
-  { kind: "evening", time: "evening_time", on: "evening_enabled", last: "last_evening_on" },
-  { kind: "summary", time: "summary_time", on: "summary_enabled", last: "last_summary_on" },
+  {
+    kind: "morning",
+    time: "morning_time",
+    on: "morning_enabled",
+    last: "last_morning_on",
+  },
+  {
+    kind: "evening",
+    time: "evening_time",
+    on: "evening_enabled",
+    last: "last_evening_on",
+  },
+  {
+    kind: "summary",
+    time: "summary_time",
+    on: "summary_enabled",
+    last: "last_summary_on",
+  },
 ];
 
 // ── Time helpers ───────────────────────────────────────────────────────────
@@ -94,7 +109,9 @@ export function dayStartUtc(tz, day) {
 }
 
 export function minutesOf(time) {
-  const [h, m] = String(time || "").split(":").map(Number);
+  const [h, m] = String(time || "")
+    .split(":")
+    .map(Number);
   return Number.isFinite(h) ? h * 60 + (Number.isFinite(m) ? m : 0) : null;
 }
 
@@ -170,7 +187,8 @@ export async function planDigests({ now = new Date() } = {}) {
         if (s[k.on] === false) continue;
         const at = minutesOf(s[k.time]);
         if (at === null) continue;
-        if (local.minutes < at || local.minutes > at + CATCH_UP_MINUTES) continue;
+        if (local.minutes < at || local.minutes > at + CATCH_UP_MINUTES)
+          continue;
         if (s[k.last] === local.day) continue;
 
         let rows;
@@ -208,10 +226,28 @@ export async function planDigests({ now = new Date() } = {}) {
             .eq("owner_user_id", s.owner_user_id);
           throw insErr;
         }
-        planned.push({ owner_user_id: s.owner_user_id, kind: k.kind, count: rows.length });
+        planned.push({
+          owner_user_id: s.owner_user_id,
+          kind: k.kind,
+          count: rows.length,
+        });
       }
     } catch (err) {
       console.error(`[OpsDigest] planning failed for ${s.owner_user_id}:`, err);
+    }
+  }
+  // Phase 4: the owner's weekly report. Imported lazily (it uses this file's
+  // time helpers) and kept separate, so a problem here can't stop the daily ones.
+  const { planWeekly } = await import("./opsWeeklyReportService.js");
+  for (const s of settings || []) {
+    try {
+      const w = await planWeekly(s, now);
+      if (w) planned.push(w);
+    } catch (err) {
+      console.error(
+        `[OpsDigest] weekly planning failed for ${s.owner_user_id}:`,
+        err,
+      );
     }
   }
   return { planned };
@@ -253,7 +289,8 @@ function taskLine(t, i) {
 
 function taskList(tasks) {
   const lines = tasks.slice(0, LIST_MAX).map(taskLine);
-  if (tasks.length > LIST_MAX) lines.push(`...and ${tasks.length - LIST_MAX} more.`);
+  if (tasks.length > LIST_MAX)
+    lines.push(`...and ${tasks.length - LIST_MAX} more.`);
   return lines.join("\n");
 }
 
@@ -272,7 +309,12 @@ function counts(tasks, tz, now = new Date()) {
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-export async function buildMorning({ owner_user_id, staff, business, tz = DEFAULT_TZ }) {
+export async function buildMorning({
+  owner_user_id,
+  staff,
+  business,
+  tz = DEFAULT_TZ,
+}) {
   const tasks = await openTasksOf(owner_user_id, staff.staff_id);
   if (!tasks.length) return { skip: "no open tasks" };
   const first = firstName(staff.name);
@@ -297,7 +339,12 @@ export async function buildMorning({ owner_user_id, staff, business, tz = DEFAUL
   };
 }
 
-export async function buildEvening({ owner_user_id, staff, business, tz = DEFAULT_TZ }) {
+export async function buildEvening({
+  owner_user_id,
+  staff,
+  business,
+  tz = DEFAULT_TZ,
+}) {
   const tasks = await openTasksOf(owner_user_id, staff.staff_id);
   if (!tasks.length) return { skip: "no open tasks" };
 
@@ -332,7 +379,12 @@ export async function buildEvening({ owner_user_id, staff, business, tz = DEFAUL
  * The owner's summary for one local day (default today). Used for the
  * evening message and for its "Show details" button.
  */
-export async function summaryData({ owner_user_id, business, timezone, day = null }) {
+export async function summaryData({
+  owner_user_id,
+  business,
+  timezone,
+  day = null,
+}) {
   const tz = safeTz(timezone);
   const now = new Date();
   const theDay = day || localNow(tz, now).day;
@@ -370,7 +422,8 @@ export async function summaryData({ owner_user_id, business, timezone, day = nul
       .order("created_at", { ascending: true })
       .limit(500),
   ]);
-  for (const r of [staffRes, doneRes, openRes, updRes]) if (r.error) throw r.error;
+  for (const r of [staffRes, doneRes, openRes, updRes])
+    if (r.error) throw r.error;
 
   const staff = staffRes.data || [];
   const names = new Map(staff.map((s) => [s.staff_id, s.name]));
@@ -378,7 +431,9 @@ export async function summaryData({ owner_user_id, business, timezone, day = nul
   const done = doneRes.data || [];
   const open = openRes.data || [];
   const overdue = sortByUrgency(
-    open.filter((t) => t.due_at && new Date(t.due_at).getTime() < now.getTime()),
+    open.filter(
+      (t) => t.due_at && new Date(t.due_at).getTime() < now.getTime(),
+    ),
   );
   const updates = updRes.data || [];
   const blockers = updates.filter((u) => u.kind === "blocker");
@@ -403,7 +458,9 @@ export async function summaryData({ owner_user_id, business, timezone, day = nul
   const sections = [`*Team summary for ${business}* (${dateLabel})`];
   sections.push(
     `Done: ${done.length}` +
-      (done.length ? `\n${cap(done, (t) => `- ${who(t.assigned_to)}: ${t.title}`)}` : ""),
+      (done.length
+        ? `\n${cap(done, (t) => `- ${who(t.assigned_to)}: ${t.title}`)}`
+        : ""),
   );
   sections.push(
     `Overdue: ${overdue.length}` +

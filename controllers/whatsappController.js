@@ -20,7 +20,14 @@ import {
 import { createNotification } from "../controllers/notificationController.js";
 import { markCodOrderConfirmed } from "./woocommerceController.js";
 import { processAssistantInbound } from "./samvaadikWaController.js";
-import { getLinkByWaId, normalizeWaId } from "../services/samvaadikWaService.js";
+import {
+  bsuidOfMessage,
+  getLinkByBsuid,
+} from "../services/waIdentityService.js";
+import {
+  getLinkByWaId,
+  normalizeWaId,
+} from "../services/samvaadikWaService.js";
 import crypto from "crypto";
 
 /**
@@ -42,6 +49,9 @@ async function isAssistantMessage(phoneNumberId, message) {
     const text = message?.type === "text" ? message.text?.body || "" : "";
     if (/^\s*link\s*[:\-]?\s*[a-z0-9]{6}\s*[.!]?\s*$/i.test(text)) return true;
 
+    const bsuid = bsuidOfMessage(message);
+    if (bsuid && (await getLinkByBsuid(bsuid).catch(() => null))) return true;
+
     const from = normalizeWaId(message?.from);
     return !!(from && (await getLinkByWaId(from)));
   } catch (err) {
@@ -58,9 +68,12 @@ async function isAssistantMessage(phoneNumberId, message) {
  * warning) so local testing still works.
  */
 function isValidMetaSignature(req) {
-  const secret = process.env.ASSISTANT_WEBHOOK_APP_SECRET || process.env.META_APP_SECRET;
+  const secret =
+    process.env.ASSISTANT_WEBHOOK_APP_SECRET || process.env.META_APP_SECRET;
   if (!secret) {
-    console.warn("[SamvaadikWA] META_APP_SECRET not set — webhook signature NOT verified");
+    console.warn(
+      "[SamvaadikWA] META_APP_SECRET not set — webhook signature NOT verified",
+    );
     return true;
   }
   const header = req.headers["x-hub-signature-256"];

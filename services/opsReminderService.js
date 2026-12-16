@@ -21,6 +21,7 @@ import { supabase } from "../config/supabase.js";
 import { isOpsKilled } from "./opsSettingsService.js";
 import { getBusinessName } from "./opsService.js";
 import { taskHasPhoto } from "./opsPhotoStore.js";
+import { buildWeekly } from "./opsWeeklyReportService.js";
 import {
   OpsInputError,
   dueLabel,
@@ -58,6 +59,7 @@ const TOO_LATE_MS = {
   morning: 2 * 60 * 60 * 1000,
   evening: 2 * 60 * 60 * 1000,
   summary: 3 * 60 * 60 * 1000,
+  weekly: 3 * 60 * 60 * 1000,
 };
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -258,7 +260,11 @@ export async function listReminders(owner_user_id, { staffId = null } = {}) {
  * Cancels one waiting reminder found by id or a few words of its message.
  * onlyFor (staff_id) limits it to reminders for that person.
  */
-export async function cancelReminder(owner_user_id, ref, { onlyFor = null } = {}) {
+export async function cancelReminder(
+  owner_user_id,
+  ref,
+  { onlyFor = null } = {},
+) {
   const key = String(ref || "").trim();
   if (!key) return { error: "Which reminder do you mean?" };
   let q = supabase
@@ -279,7 +285,9 @@ export async function cancelReminder(owner_user_id, ref, { onlyFor = null } = {}
     const words = k.split(" ").filter(Boolean);
     hits = rows.filter((r) => norm(r.message) === k);
     if (!hits.length) {
-      hits = rows.filter((r) => words.every((w) => norm(r.message).includes(w)));
+      hits = rows.filter((r) =>
+        words.every((w) => norm(r.message).includes(w)),
+      );
     }
   }
   const names = await staffNames(owner_user_id);
@@ -289,7 +297,8 @@ export async function cancelReminder(owner_user_id, ref, { onlyFor = null } = {}
       candidates: hits.slice(0, 5).map((r) => shapeReminder(r, names)),
     };
   }
-  if (!hits.length) return { error: "I couldn't find a waiting reminder like that." };
+  if (!hits.length)
+    return { error: "I couldn't find a waiting reminder like that." };
 
   const { data: done, error: updErr } = await supabase
     .from("ops_reminders")
@@ -318,7 +327,11 @@ async function finish(row, outcome) {
       claimed_at: null,
     };
   } else if (outcome.cancel) {
-    patch = { status: "cancelled", last_error: outcome.cancel, claimed_at: null };
+    patch = {
+      status: "cancelled",
+      last_error: outcome.cancel,
+      claimed_at: null,
+    };
   } else if ((row.attempts || 0) >= MAX_ATTEMPTS) {
     patch = {
       status: "failed",
@@ -376,7 +389,8 @@ function makeCache() {
       return enabled.get(owner);
     },
     async business(owner) {
-      if (!business.has(owner)) business.set(owner, await getBusinessName(owner));
+      if (!business.has(owner))
+        business.set(owner, await getBusinessName(owner));
       return business.get(owner);
     },
   };
@@ -397,10 +411,12 @@ const taskIsOpen = (t) => t && ["open", "in_progress"].includes(t.status);
 
 async function deliverReminder(row, business) {
   const staff = await getStaff(row.staff_id);
-  if (!staff || staff.status !== "active") return { cancel: "person not active" };
+  if (!staff || staff.status !== "active")
+    return { cancel: "person not active" };
 
   const task = await getTask(row.task_id);
-  if (row.task_id && !taskIsOpen(task)) return { cancel: "task already closed" };
+  if (row.task_id && !taskIsOpen(task))
+    return { cancel: "task already closed" };
 
   let fromLabel = business;
   let fromText = ` from ${business}`;
@@ -456,7 +472,8 @@ async function deliverEscalation(row) {
   const task = await getTask(row.task_id);
   if (!taskIsOpen(task)) return { cancel: "task already done" };
   const subject = await getStaff(row.staff_id);
-  if (!subject || subject.status === "removed") return { cancel: "person removed" };
+  if (!subject || subject.status === "removed")
+    return { cancel: "person removed" };
 
   const dueWhen = task.due_at ? whenLabel(task.due_at) : null;
   // row.created_at = when the reminder went out (this row was made then)
@@ -517,7 +534,8 @@ async function deliver(row, cache) {
     case "morning":
     case "evening": {
       const staff = await getStaff(row.staff_id);
-      if (!staff || staff.status !== "active") return { cancel: "person not active" };
+      if (!staff || staff.status !== "active")
+        return { cancel: "person not active" };
       const args = {
         owner_user_id: row.owner_user_id,
         staff,
@@ -525,13 +543,25 @@ async function deliver(row, cache) {
         tz: safeTz(settings.timezone),
       };
       const built =
-        row.kind === "morning" ? await buildMorning(args) : await buildEvening(args);
+        row.kind === "morning"
+          ? await buildMorning(args)
+          : await buildEvening(args);
       if (built.skip) return { cancel: built.skip };
       const r = await reachStaff(staff, built);
       return asOutcome(r);
     }
     case "summary": {
       const built = await buildSummary({
+        owner_user_id: row.owner_user_id,
+        business,
+        timezone: settings.timezone,
+      });
+      if (built.skip) return { cancel: built.skip };
+      const r = await reachOwner(row.owner_user_id, built);
+      return asOutcome(r);
+    }
+    case "weekly": {
+      const built = await buildWeekly({
         owner_user_id: row.owner_user_id,
         business,
         timezone: settings.timezone,
@@ -550,7 +580,10 @@ async function deliver(row, cache) {
  * a serverless function with a short time limit; the scheduler calls again
  * straight away while `more` is true.
  */
-export async function processDueReminders({ limit = 10, budgetMs = 7000 } = {}) {
+export async function processDueReminders({
+  limit = 10,
+  budgetMs = 7000,
+} = {}) {
   if (isOpsKilled()) return { skipped: "kill switch on" };
   const started = Date.now();
   const { data: rows, error } = await supabase.rpc("claim_ops_reminders", {
@@ -558,7 +591,14 @@ export async function processDueReminders({ limit = 10, budgetMs = 7000 } = {}) 
   });
   if (error) throw error;
   const claimed = rows || [];
-  const result = { claimed: claimed.length, sent: 0, cancelled: 0, retry: 0, failed: 0, released: 0 };
+  const result = {
+    claimed: claimed.length,
+    sent: 0,
+    cancelled: 0,
+    retry: 0,
+    failed: 0,
+    released: 0,
+  };
   const cache = makeCache();
 
   for (let i = 0; i < claimed.length; i++) {
@@ -573,7 +613,10 @@ export async function processDueReminders({ limit = 10, budgetMs = 7000 } = {}) 
     try {
       outcome = await deliver(row, cache);
     } catch (err) {
-      console.error(`[OpsReminders] ${row.kind} ${row.reminder_id} failed:`, err);
+      console.error(
+        `[OpsReminders] ${row.kind} ${row.reminder_id} failed:`,
+        err,
+      );
       outcome = { error: err.message };
     }
     const status = await finish(row, outcome);

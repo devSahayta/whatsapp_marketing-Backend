@@ -20,6 +20,7 @@
 import { listTasks } from "./opsTaskService.js";
 import { markDoneFromButton } from "./opsReminderService.js";
 import { summaryData } from "./opsDigestService.js";
+import { weeklyData, weeklyText } from "./opsWeeklyReportService.js";
 import {
   myTasksText,
   teamTasksText,
@@ -28,25 +29,83 @@ import {
 } from "./opsButtonService.js";
 
 const MY_TASKS = new Set([
-  "task", "tasks", "my task", "my tasks", "show my tasks", "show tasks",
-  "task list", "my task list", "list", "pending", "pending tasks", "open tasks",
-  "mere tasks", "mere task", "mera task", "meri tasks", "mera kaam", "mere kaam",
-  "kaam", "kya kaam hai", "aaj ka kaam",
+  "task",
+  "tasks",
+  "my task",
+  "my tasks",
+  "show my tasks",
+  "show tasks",
+  "task list",
+  "my task list",
+  "list",
+  "pending",
+  "pending tasks",
+  "open tasks",
+  "mere tasks",
+  "mere task",
+  "mera task",
+  "meri tasks",
+  "mera kaam",
+  "mere kaam",
+  "kaam",
+  "kya kaam hai",
+  "aaj ka kaam",
 ]);
 const TEAM_TASKS = new Set([
-  "team tasks", "team task", "show team tasks", "all tasks", "team ke tasks",
-  "team ka kaam", "sabke tasks",
+  "team tasks",
+  "team task",
+  "show team tasks",
+  "all tasks",
+  "team ke tasks",
+  "team ka kaam",
+  "sabke tasks",
 ]);
 const SUMMARY = new Set([
-  "summary", "team summary", "daily summary", "today summary", "todays summary",
-  "today's summary", "aaj ka summary", "summary today",
+  "summary",
+  "team summary",
+  "daily summary",
+  "today summary",
+  "todays summary",
+  "today's summary",
+  "aaj ka summary",
+  "summary today",
+]);
+// Phase 4: the weekly numbers. Owner and managers only.
+const WEEK = new Set([
+  "week",
+  "report",
+  "weekly",
+  "weekly report",
+  "week report",
+  "this week",
+  "team report",
+  "team week",
+  "is hafte",
+  "is hafte ka report",
+  "hafte ka report",
+]);
+const LAST_WEEK = new Set([
+  "last week",
+  "last week report",
+  "pichla hafta",
+  "pichle hafte",
 ]);
 // The owner's chat is also the marketing assistant, where words like "list"
 // or "pending" can mean contacts or campaigns. Only clearly-team words here.
 const OWNER_TASKS = new Set([
-  "task", "tasks", "my tasks", "team tasks", "team task", "show team tasks",
-  "all tasks", "open tasks", "pending tasks", "task list", "team ke tasks",
-  "team ka kaam", "sabke tasks",
+  "task",
+  "tasks",
+  "my tasks",
+  "team tasks",
+  "team task",
+  "show team tasks",
+  "all tasks",
+  "open tasks",
+  "pending tasks",
+  "task list",
+  "team ke tasks",
+  "team ka kaam",
+  "sabke tasks",
 ]);
 const DONE_WORD =
   "(?:done|ho gaya|ho gya|hogaya|hogya|ho gyi|ho gayi|complete|completed|finished|finish|khatam|kar diya|kr diya)";
@@ -74,6 +133,8 @@ export function matchFastCommand(text) {
   if (MY_TASKS.has(t)) return { kind: "my_tasks" };
   if (TEAM_TASKS.has(t)) return { kind: "team_tasks" };
   if (SUMMARY.has(t)) return { kind: "summary" };
+  if (WEEK.has(t)) return { kind: "week", period: "this" };
+  if (LAST_WEEK.has(t)) return { kind: "week", period: "last" };
   const m = t.match(DONE_RE);
   if (m) {
     const n = Number(m[1] || m[2]);
@@ -112,7 +173,13 @@ export function lastNumberedList(history) {
  * Team member or manager. Returns the reply text, or null to let the AI
  * handle the message.
  */
-export async function fastReplyForTeam({ owner_user_id, staff, role, history, text }) {
+export async function fastReplyForTeam({
+  owner_user_id,
+  staff,
+  role,
+  history,
+  text,
+}) {
   const cmd = matchFastCommand(text);
   if (!cmd) return null;
 
@@ -121,6 +188,10 @@ export async function fastReplyForTeam({ owner_user_id, staff, role, history, te
     return role === "manager"
       ? teamTasksText(owner_user_id)
       : myTasksText(owner_user_id, staff);
+  }
+  if (cmd.kind === "week") {
+    if (role !== "manager") return null;
+    return weeklyText(await weeklyData(owner_user_id, { period: cmd.period }));
   }
   if (cmd.kind !== "done") return null; // "summary" from staff: let the AI answer
 
@@ -133,7 +204,10 @@ export async function fastReplyForTeam({ owner_user_id, staff, role, history, te
 
   // Find that task among THIS person's open tasks. If it isn't theirs (a
   // manager's team list) or the title matches more than one, the AI decides.
-  const open = await listTasks(owner_user_id, { assignedTo: staff.staff_id, limit: 50 });
+  const open = await listTasks(owner_user_id, {
+    assignedTo: staff.staff_id,
+    limit: 50,
+  });
   const matches = open.filter((t) => normTitle(t.title) === normTitle(title));
   if (matches.length !== 1) {
     if (matches.length === 0 && role !== "manager") {
@@ -155,7 +229,8 @@ export async function fastReplyForTeam({ owner_user_id, staff, role, history, te
 
   const r = await markDoneFromButton(owner_user_id, staff, matches[0].task_id);
   if (r.error) return null;
-  if (r.already) return `*${r.task.title}* is already closed. Nothing more to do.`;
+  if (r.already)
+    return `*${r.task.title}* is already closed. Nothing more to do.`;
   if (r.needs_photo) return needsPhotoText(r.task.title);
   return (
     `Marked *${r.task.title}* as done.` +
@@ -178,6 +253,14 @@ export async function fastReplyForOwner({ owner_user_id, business, text }) {
       timezone: await timezoneOf(owner_user_id),
     });
     return s.text;
+  }
+  if (cmd.kind === "week") {
+    // A bare "report" from the owner may mean a campaign report: AI decides.
+    if (normalizeCommand(text) === "report") return null;
+    return weeklyText(
+      await weeklyData(owner_user_id, { period: cmd.period }),
+      business,
+    );
   }
   return null; // "done 2" from the owner: the assistant handles it
 }

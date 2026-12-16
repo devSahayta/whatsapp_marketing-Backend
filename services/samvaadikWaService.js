@@ -20,6 +20,12 @@ import {
   uploadMediaForMessage,
 } from "./whatsappTemplateService.js";
 import { isOpsEnabled } from "./opsSettingsService.js";
+import {
+  isBsuid,
+  recipientField,
+  getLinkByBsuid,
+  saveBsuid,
+} from "./waIdentityService.js";
 
 const GRAPH_BASE = "https://graph.facebook.com/v21.0";
 // Same pattern as whatsappTemplateController.js — Node's built-in globals,
@@ -44,6 +50,7 @@ const SESSION_HISTORY_LIMIT = 20; // mirrors the trim handleSamvaadikChat alread
  */
 export function normalizeWaId(raw, defaultCountryCode = "91") {
   if (!raw) return null;
+  if (isBsuid(raw)) return raw; // a person we only know by their BSUID
   let cleaned = String(raw).replace(/[\s\-().]/g, "");
   if (cleaned.startsWith("+")) {
     const digits = cleaned.replace(/\D/g, "");
@@ -203,6 +210,11 @@ export async function listLinksForUser(user_id) {
 }
 
 export async function unlinkLink(link_id, user_id) {
+  await supabase
+    .from("samvaadik_wa_links")
+    .update({ bsuid: null })
+    .eq("link_id", link_id)
+    .eq("user_id", user_id);
   const { data, error } = await supabase
     .from("samvaadik_wa_links")
     .update({ status: "unlinked", unlinked_at: new Date().toISOString() })
@@ -235,7 +247,7 @@ export async function getLinkByWaId(wa_id) {
  * previously unlinked. Returns { user_id, link_id } on success, or
  * { error: "..." } on an invalid/expired/already-used code.
  */
-export async function consumeLinkCode(rawCode, wa_id) {
+export async function consumeLinkCode(rawCode, wa_id, { bsuid = null } = {}) {
   const code = String(rawCode || "")
     .trim()
     .toUpperCase();
@@ -256,13 +268,15 @@ export async function consumeLinkCode(rawCode, wa_id) {
 
   // All safety checks happen BEFORE the code is used up, so a wrong attempt
   // (for example a forwarded invite) never burns the real person's code.
-  const { data: existing, error: existingErr } = await supabase
+  let { data: existing, error: existingErr } = await supabase
     .from("samvaadik_wa_links")
     .select("link_id, user_id, role, staff_id")
     .eq("wa_id", wa_id)
     .eq("status", "active")
     .maybeSingle();
   if (existingErr) throw existingErr;
+  if (!existing && bsuid) existing = await getLinkByBsuid(bsuid);
+  let phoneHidden = false; // team invite accepted without seeing the number
 
   if (codeRole !== "owner") {
     // Team-member invite
@@ -282,7 +296,24 @@ export async function consumeLinkCode(rawCode, wa_id) {
     ) {
       return { error: "STAFF_NOT_FOUND", role: codeRole };
     }
-    if (normalizeWaId(staff.phone) !== wa_id) {
+    if (isBsuid(wa_id)) {
+      // They use a WhatsApp username and Meta didn't send their number, so
+      // there is nothing to compare. The single-use code identifies them, we
+      // keep messaging the number the owner saved, and the owner is told.
+      wa_id = normalizeWaId(staff.phone);
+      if (!wa_id) return { error: "STAFF_NOT_FOUND", role: codeRole };
+      phoneHidden = true;
+      const { data: onNumber, error: onErr } = await supabase
+        .from("samvaadik_wa_links")
+        .select("link_id, user_id, role, staff_id")
+        .eq("wa_id", wa_id)
+        .eq("status", "active")
+        .maybeSingle();
+      if (onErr) throw onErr;
+      if (onNumber && onNumber.staff_id !== codeRow.staff_id) {
+        return { error: "ALREADY_LINKED", role: codeRole };
+      }
+    } else if (normalizeWaId(staff.phone) !== wa_id) {
       return { error: "WRONG_NUMBER", role: codeRole };
     }
     // This number already belongs to someone else (an account owner or
@@ -330,12 +361,15 @@ export async function consumeLinkCode(rawCode, wa_id) {
   // a different account), so start with an empty conversation — never carry
   // over history from the previous link.
   await clearSession(link.link_id);
+  if (bsuid) await saveBsuid(link, bsuid);
 
   return {
     user_id: link.user_id,
     link_id: link.link_id,
     role: link.role || "owner",
     staff_id: link.staff_id || null,
+    wa_id,
+    phone_hidden: phoneHidden,
   };
 }
 
@@ -696,7 +730,7 @@ export async function sendAssistantWhatsAppText(to, text) {
         `${GRAPH_BASE}/${phoneNumberId}/messages`,
         {
           messaging_product: "whatsapp",
-          to,
+          ...recipientField(to),
           type: "text",
           text: { body: chunk },
         },
@@ -741,7 +775,12 @@ export async function sendAssistantTextStrict(to, text) {
   try {
     const res = await axios.post(
       `${GRAPH_BASE}/${phoneNumberId}/messages`,
-      { messaging_product: "whatsapp", to, type: "text", text: { body } },
+      {
+        messaging_product: "whatsapp",
+        ...recipientField(to),
+        type: "text",
+        text: { body },
+      },
       {
         headers: {
           Authorization: `Bearer ${token}`,
@@ -831,7 +870,7 @@ export async function sendAssistantTemplate(
       `${GRAPH_BASE}/${phoneNumberId}/messages`,
       {
         messaging_product: "whatsapp",
-        to,
+        ...recipientField(to),
         type: "template",
         template: { name, language: { code: language }, components },
       },
@@ -861,7 +900,11 @@ export async function sendAssistantTemplate(
  * (an image message, or a template's image header). Meta keeps it 30 days.
  * Returns { ok, mediaId } or { ok:false, error }. Never throws.
  */
-export async function uploadAssistantMedia(buffer, mimeType, fileName = "photo") {
+export async function uploadAssistantMedia(
+  buffer,
+  mimeType,
+  fileName = "photo",
+) {
   if (isDryRun()) return { ok: true, mediaId: `dry-run-media-${Date.now()}` };
   const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
   const token = process.env.ASSISTANT_WA_TOKEN;
@@ -881,7 +924,10 @@ export async function uploadAssistantMedia(buffer, mimeType, fileName = "photo")
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.id) {
-      return { ok: false, error: data?.error?.message || `upload ${res.status}` };
+      return {
+        ok: false,
+        error: data?.error?.message || `upload ${res.status}`,
+      };
     }
     return { ok: true, mediaId: data.id };
   } catch (err) {
@@ -896,9 +942,15 @@ export async function uploadAssistantMedia(buffer, mimeType, fileName = "photo")
  * Never throws. Returns { ok, wamid } or { ok:false, error, code }.
  */
 export async function sendAssistantImage(to, mediaId, caption = "") {
-  const text = String(caption || "").trim().slice(0, 1024);
+  const text = String(caption || "")
+    .trim()
+    .slice(0, 1024);
   if (isDryRun()) {
-    dryRunOutbox.push({ to, text: `[image ${mediaId}] ${text}`, image: mediaId });
+    dryRunOutbox.push({
+      to,
+      text: `[image ${mediaId}] ${text}`,
+      image: mediaId,
+    });
     console.log(`[DRY RUN] image to ${to}: [${mediaId}] ${text}\n`);
     return { ok: true };
   }
@@ -912,7 +964,7 @@ export async function sendAssistantImage(to, mediaId, caption = "") {
       `${GRAPH_BASE}/${phoneNumberId}/messages`,
       {
         messaging_product: "whatsapp",
-        to,
+        ...recipientField(to),
         type: "image",
         image: { id: String(mediaId), ...(text ? { caption: text } : {}) },
       },
@@ -927,7 +979,11 @@ export async function sendAssistantImage(to, mediaId, caption = "") {
     return { ok: true, wamid: res.data?.messages?.[0]?.id || null };
   } catch (err) {
     const e = err.response?.data?.error;
-    console.warn("[SamvaadikWA] image send failed:", e?.code, e?.message || err.message);
+    console.warn(
+      "[SamvaadikWA] image send failed:",
+      e?.code,
+      e?.message || err.message,
+    );
     return { ok: false, error: e?.message || err.message, code: e?.code };
   }
 }

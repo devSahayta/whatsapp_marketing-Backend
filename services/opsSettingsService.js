@@ -63,6 +63,9 @@ const SCHEDULE_FIELDS = [
   "morning_enabled",
   "evening_enabled",
   "summary_enabled",
+  "weekly_report_enabled",
+  "weekly_report_day",
+  "weekly_report_time",
 ];
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)(:00)?$/;
 
@@ -76,6 +79,9 @@ function shapeSchedule(row) {
     morning_enabled: row?.morning_enabled !== false,
     evening_enabled: row?.evening_enabled !== false,
     summary_enabled: row?.summary_enabled !== false,
+    weekly_report_enabled: row?.weekly_report_enabled !== false,
+    weekly_report_day: row?.weekly_report_day ?? 1,
+    weekly_report_time: hhmm(row?.weekly_report_time, "09:30"),
   };
 }
 
@@ -96,7 +102,22 @@ export async function getSchedule(owner_user_id) {
  */
 export async function setSchedule(owner_user_id, input = {}) {
   const patch = {};
-  for (const k of ["morning_time", "evening_time", "summary_time"]) {
+  if (input.weekly_report_day !== undefined) {
+    const d = Number(input.weekly_report_day);
+    if (!Number.isInteger(d) || d < 0 || d > 6) {
+      const err = new Error("Please choose a valid day.");
+      err.status = 400;
+      err.code = "BAD_DAY";
+      throw err;
+    }
+    patch.weekly_report_day = d;
+  }
+  for (const k of [
+    "morning_time",
+    "evening_time",
+    "summary_time",
+    "weekly_report_time",
+  ]) {
     if (input[k] === undefined) continue;
     const v = String(input[k]).trim();
     if (!TIME_RE.test(v)) {
@@ -107,7 +128,12 @@ export async function setSchedule(owner_user_id, input = {}) {
     }
     patch[k] = v.length === 5 ? `${v}:00` : v;
   }
-  for (const k of ["morning_enabled", "evening_enabled", "summary_enabled"]) {
+  for (const k of [
+    "morning_enabled",
+    "evening_enabled",
+    "summary_enabled",
+    "weekly_report_enabled",
+  ]) {
     if (input[k] === undefined) continue;
     patch[k] = input[k] === true;
   }

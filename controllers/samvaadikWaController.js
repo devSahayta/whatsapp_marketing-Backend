@@ -52,6 +52,9 @@ import {
 import { isOpsEnabled } from "../services/opsSettingsService.js";
 import { fastReplyForOwner } from "../services/opsFastReplyService.js";
 import { getBusinessName } from "../services/opsService.js";
+import { resolveSender } from "../services/waIdentityService.js";
+import { reachOwner } from "../services/opsNotifyService.js";
+import { getStaffById } from "../services/opsService.js";
 
 // ── Dashboard endpoints (Kinde-authed) ──────────────────────────────────────
 
@@ -505,11 +508,20 @@ export async function processAssistantInbound(value) {
     const message = value?.messages?.[0];
     if (!message) return;
 
-    const from = normalizeWaId(message.from);
-    if (!from) {
-      console.warn(
-        "[SamvaadikWA] Could not normalize inbound wa_id:",
-        message.from,
+    // Phase 4: BSUID first, then phone. `from` is the address of this person
+    // for the rest of the flow (their phone number, or their BSUID).
+    const sender = await resolveSender(value, normalizeWaId);
+    if (!sender) return;
+    const from = sender.from;
+    if (
+      sender.mismatch &&
+      !(message.type === "text" && LINK_CODE_RE.test(message.text?.body || ""))
+    ) {
+      await sendAssistantWhatsAppText(
+        sender.bsuid,
+        "This number was connected to Samvaadik from a different WhatsApp account, " +
+          "so it needs to be connected again. If it's you, please get a new link or invite " +
+          "from your Samvaadik dashboard or your manager.",
       );
       return;
     }
@@ -572,7 +584,9 @@ export async function processAssistantInbound(value) {
     // call either way, whether this number is already linked or not.
     const linkMatch = text.match(LINK_CODE_RE);
     if (linkMatch) {
-      const result = await consumeLinkCode(linkMatch[1], from);
+      const result = await consumeLinkCode(linkMatch[1], from, {
+        bsuid: sender.bsuid,
+      });
       if (result.error && result.role && result.role !== "owner") {
         await sendAssistantWhatsAppText(from, teamInviteProblem(result.error));
         return;
@@ -594,9 +608,21 @@ export async function processAssistantInbound(value) {
         return;
       }
       if (result.role && result.role !== "owner") {
-        await onTeamMemberLinked(result, from);
+        const address = result.wa_id || from;
+        await touchLastInbound(address);
+        await onTeamMemberLinked(result, address);
+        if (result.phone_hidden) {
+          const joined = await getStaffById(result.staff_id);
+          const name = joined?.name || "A team member";
+          await reachOwner(result.user_id, {
+            text:
+              `${name} just joined your team on Samvaadik from a WhatsApp username, so WhatsApp didn't show us their number. ` +
+              `If that wasn't ${name}, remove them on the Team page.`,
+          });
+        }
         return;
       }
+      await touchLastInbound(result.wa_id || from); // their 24-hour window is open now
       await sendAssistantWhatsAppText(
         from,
         "This number is now linked to your Samvaadik account. " +
@@ -644,7 +670,11 @@ export async function processAssistantInbound(value) {
         await sendAssistantWhatsAppText(from, reply);
         await saveSessionMessages(link.link_id, [
           ...history,
-          { role: "user", content: buttonLabelOf(message), wamid: message.id || null },
+          {
+            role: "user",
+            content: buttonLabelOf(message),
+            wamid: message.id || null,
+          },
           { role: "assistant", content: reply },
         ]);
         return;
@@ -698,14 +728,19 @@ export async function processAssistantInbound(value) {
     // Team switched on: "tasks" / "summary" get a fixed reply from the
     // database (no AI, no credits). Not while the assistant is waiting for
     // an answer about something else (e.g. confirming a campaign).
-    if ((await isOpsEnabled(link.user_id)) && !(await getPendingAction(link.link_id))) {
+    if (
+      (await isOpsEnabled(link.user_id)) &&
+      !(await getPendingAction(link.link_id))
+    ) {
       const fast = await fastReplyForOwner({
         owner_user_id: link.user_id,
         business: await getBusinessName(link.user_id),
         text,
       });
       if (fast) {
-        console.log(`[OpsFast] owner=${link.user_id} "${text.slice(0, 30)}" answered without AI`);
+        console.log(
+          `[OpsFast] owner=${link.user_id} "${text.slice(0, 30)}" answered without AI`,
+        );
         await sendAssistantWhatsAppText(from, fast);
         await saveSessionMessages(link.link_id, [
           ...history,
