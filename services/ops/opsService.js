@@ -116,8 +116,20 @@ export async function addStaff(owner_user_id, { name, phone, role }) {
     );
   }
   // Never take over a number that is already used by a Samvaadik account
+  // (except the owner adding their own number, as a manager)
   const existingLink = await getLinkByWaId(wa);
-  if (existingLink) {
+  const ownerAddingSelf =
+    existingLink?.role === "owner" &&
+    existingLink.user_id === owner_user_id &&
+    !existingLink.staff_id;
+  if (ownerAddingSelf && staffRole !== "manager") {
+    throw opsError(
+      "OWNER_NEEDS_MANAGER",
+      "This is your own owner number. Add yourself as a manager.",
+      409,
+    );
+  }
+  if (existingLink && !ownerAddingSelf) {
     throw opsError(
       "PHONE_IN_USE",
       "This number is already linked to a Samvaadik account, so it can't be added as a team member.",
@@ -194,6 +206,7 @@ export async function updateStaff(owner_user_id, staff_id, { name, role }) {
       .update({ role: patch.role })
       .eq("staff_id", staff_id)
       .eq("user_id", owner_user_id)
+      .neq("role", "owner") // an owner who is also on the team stays owner
       .eq("status", "active");
   }
   return data;
@@ -226,6 +239,13 @@ export async function removeStaffMember(staff_id, owner_user_id = null) {
     .from("samvaadik_wa_links")
     .update({ bsuid: null })
     .eq("staff_id", staff_id);
+
+  // An owner who was also on their own team keeps their owner access.
+  await supabase
+    .from("samvaadik_wa_links")
+    .update({ staff_id: null })
+    .eq("staff_id", staff_id)
+    .eq("role", "owner");
 
   const { data: links } = await supabase
     .from("samvaadik_wa_links")

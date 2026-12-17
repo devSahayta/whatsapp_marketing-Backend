@@ -46,7 +46,10 @@ import {
   rescheduleTask,
   cancelTask,
 } from "../services/ops/opsTaskChangeService.js";
-import { weeklyData, weeklyText } from "../services/ops/opsWeeklyReportService.js";
+import {
+  weeklyData,
+  weeklyText,
+} from "../services/ops/opsWeeklyReportService.js";
 import * as taskService from "../services/ops/opsTaskService.js";
 import {
   createRecurringTask,
@@ -504,12 +507,16 @@ const BY_ROLE = {
   ],
 };
 
-export function opsToolNamesFor(role) {
-  return BY_ROLE[role] || [];
+// An owner who is also on their own team has tasks and updates of their own.
+const OWNER_SELF_TOOLS = ["ops_my_tasks", "ops_log_update"];
+
+export function opsToolNamesFor(role, { self = false } = {}) {
+  const names = BY_ROLE[role] || [];
+  return role === "owner" && self ? [...OWNER_SELF_TOOLS, ...names] : names;
 }
 
-export function opsToolsFor(role) {
-  return opsToolNamesFor(role).map((n) => DEFS[n]);
+export function opsToolsFor(role, opts) {
+  return opsToolNamesFor(role, opts).map((n) => DEFS[n]);
 }
 
 const isPrivileged = (role) => role === "manager" || role === "owner";
@@ -561,7 +568,7 @@ function pickStaff(list, query) {
  */
 export async function executeOpsTool(name, input = {}, ctx) {
   const { owner_user_id, actor } = ctx;
-  if (!opsToolNamesFor(actor.role).includes(name)) {
+  if (!opsToolNamesFor(actor.role, { self: !!actor.staff_id }).includes(name)) {
     return { error: "That action isn't available to you." };
   }
   try {
@@ -642,7 +649,12 @@ export async function executeOpsTool(name, input = {}, ctx) {
         );
         let creator_notified;
         let report_saved;
-        if (status === "done" && actor.role !== "owner") {
+        // (An owner counts as the doer when it is their own task.)
+        if (
+          status === "done" &&
+          (actor.role !== "owner" ||
+            (actor.staff_id && raw.assigned_to === actor.staff_id))
+        ) {
           const report = cleanReport(input.report, 600);
           const missing = cleanReport(input.missing, 200);
           // Keep what they delivered with the task (shows in reports/summaries).
@@ -661,7 +673,10 @@ export async function executeOpsTool(name, input = {}, ctx) {
           }
           // Whoever gave the task gets the actual answer, not just "finished".
           // Nobody is messaged about a task they gave themselves.
-          if (raw.created_by !== actor.staff_id) {
+          if (
+            raw.created_by !== actor.staff_id &&
+            !(actor.role === "owner" && !raw.created_by)
+          ) {
             const n = await notifyTaskCreator(
               owner_user_id,
               raw,

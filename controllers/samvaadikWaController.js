@@ -40,6 +40,7 @@ import {
   touchLastInbound,
 } from "../services/samvaadikWaService.js";
 import {
+  handleOwnerAsMember,
   handleTeamMemberMessage,
   onTeamMemberLinked,
   teamInviteProblem,
@@ -54,7 +55,7 @@ import { fastReplyForOwner } from "../services/ops/opsFastReplyService.js";
 import { getBusinessName } from "../services/ops/opsService.js";
 import { resolveSender } from "../services/waIdentityService.js";
 import { reachOwner } from "../services/ops/opsNotifyService.js";
-import { getStaffById } from "../services/ops/opsService.js";
+import { getStaffById, recordConsent } from "../services/ops/opsService.js";
 
 // ── Dashboard endpoints (Kinde-authed) ──────────────────────────────────────
 
@@ -452,6 +453,8 @@ async function runModelTurn(link, from, withUser) {
       channel: "whatsapp",
       channelContext: {
         link_id: link.link_id,
+        // set when the owner is also a manager on their own team
+        staff_id: link.staff_id || null,
         staged_upload: stagedUpload,
         // True only for the very first message of a brand-new conversation
         // (nothing saved yet), so the assistant can introduce itself once
@@ -542,6 +545,9 @@ export async function processAssistantInbound(value) {
         await handleTeamMemberMessage(teamLink, from, message);
         return;
       }
+      // Owner and manager on the same number: team-only things first.
+      if (teamLink && (await handleOwnerAsMember(teamLink, from, message)))
+        return;
     }
 
     // Documents (CSV/Excel contact lists, or anything offered as a template
@@ -600,6 +606,8 @@ export async function processAssistantInbound(value) {
             EMPTY_CODE: "That code looks empty.",
             TEAM_NUMBER:
               "This number is registered as a team member, so it can't be linked as an account owner.",
+            STAFF_NUMBER:
+              "This number is on your team as staff. Change its role to Manager on the Team page first.",
           }[result.error] || "That code isn't valid.";
         await sendAssistantWhatsAppText(
           from,
@@ -623,6 +631,20 @@ export async function processAssistantInbound(value) {
         return;
       }
       await touchLastInbound(result.wa_id || from); // their 24-hour window is open now
+      if (result.staff_id) {
+        // Owner + manager on one number. Sending the code is their consent.
+        await recordConsent(result.staff_id);
+        const me = await getStaffById(result.staff_id);
+        await sendAssistantWhatsAppText(
+          from,
+          `Done${me?.name ? `, ${me.name}` : ""}. This number is now both *owner* and *manager*.\n\n` +
+            `- Team: assign, move or cancel tasks, or send *week* for the report\n` +
+            `- Your own work: send *my tasks*\n` +
+            `- Marketing: ask me to create a campaign or message a customer\n\n` +
+            `This number has full owner access. You can remove that any time from Integrations.`,
+        );
+        return;
+      }
       await sendAssistantWhatsAppText(
         from,
         "This number is now linked to your Samvaadik account. " +

@@ -174,6 +174,7 @@ export async function weeklyData(
       overdue: sum("overdue"),
       updates: sum("updates"),
       blockers: sum("blockers"),
+      with_deadline: withDeadline,
       on_time_percent: withDeadline
         ? Math.round(((withDeadline - sum("late")) / withDeadline) * 100)
         : null,
@@ -196,15 +197,18 @@ export function weeklyText(d, business = null) {
         `${p.pending} pending` + (p.overdue ? ` (${p.overdue} overdue)` : ""),
       );
     if (p.blockers) bits.push(plural(p.blockers, "blocker"));
-    const rate =
-      p.on_time_percent === null ? "" : ` · ${p.on_time_percent}% on time`;
+    const rate = p.with_deadline
+      ? ` · ${p.with_deadline - p.late} of ${p.with_deadline} deadline${p.with_deadline === 1 ? "" : "s"} met`
+      : "";
     lines.push(`- *${p.name}*: ${bits.join(", ")}${rate}`);
   }
   const t = d.total;
   lines.push(
     "",
     `Total: ${t.done} done, ${t.late} late, ${t.pending} pending` +
-      (t.on_time_percent === null ? "." : `. ${t.on_time_percent}% on time.`),
+      (t.with_deadline
+        ? `. ${t.with_deadline - t.late} of ${t.with_deadline} deadline${t.with_deadline === 1 ? "" : "s"} met.`
+        : "."),
   );
   return lines.join("\n");
 }
