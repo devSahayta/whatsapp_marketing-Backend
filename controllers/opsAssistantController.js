@@ -16,20 +16,20 @@ import {
   saveSessionMessages,
   clearSession,
 } from "../services/samvaadikWaService.js";
-import { runOpsAssistant } from "../services/opsAiService.js";
-import { alertOwnerTeamPaused } from "../services/opsPausedService.js";
-import { fastReplyForTeam } from "../services/opsFastReplyService.js";
+import { runOpsAssistant } from "../services/ops/opsAiService.js";
+import { alertOwnerTeamPaused } from "../services/ops/opsPausedService.js";
+import { fastReplyForTeam } from "../services/ops/opsFastReplyService.js";
 import {
   imageOf,
   handleTeamPhoto,
   resolvePendingPhoto,
   photoChatLine,
-} from "../services/opsPhotoService.js";
+} from "../services/ops/opsPhotoService.js";
 import {
   activeRunForStaff,
   advanceChecklistRun,
-} from "../services/opsChecklistService.js";
-import { getOpsBalance } from "../services/opsBillingService.js";
+} from "../services/ops/opsChecklistService.js";
+import { getOpsBalance } from "../services/ops/opsBillingService.js";
 import {
   transcribeWhatsAppAudio,
   voiceFailureMessage,
@@ -39,14 +39,14 @@ import {
   opsPayloadOf,
   buttonLabelOf,
   handleOpsButton,
-} from "../services/opsButtonService.js";
-import { isOpsEnabled } from "../services/opsSettingsService.js";
+} from "../services/ops/opsButtonService.js";
+import { isOpsEnabled } from "../services/ops/opsSettingsService.js";
 import {
   getStaffById,
   getBusinessName,
   recordConsent,
   removeStaffMember,
-} from "../services/opsService.js";
+} from "../services/ops/opsService.js";
 
 const YES_RE =
   /^\s*(yes|y|yeah|yep|ok|okay|i agree|agree|agreed|sure|haan|han|ha)\s*[.!]?\s*$/i;

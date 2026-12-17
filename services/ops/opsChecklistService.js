@@ -1,4 +1,4 @@
-// services/opsChecklistService.js
+// services/ops/opsChecklistService.js
 //
 // Team (Operations Assistant) – Phase 2: checklists. A checklist is a
 // reusable, named list of steps (an opening routine, a closing routine, a
@@ -10,11 +10,11 @@
 // (checklistStepReply, checked before the normal AI turn) directly from the
 // database — never through the AI — so it costs nothing and can never be
 // confused with the free-form chat. It also can't collide with the existing
-// "done 2" / "2 done" fast-reply command (services/opsFastReplyService.js):
+// "done 2" / "2 done" fast-reply command (services/ops/opsFastReplyService.js):
 // that command's regex always requires a number, while a checklist step
 // reply is always the bare word "done" or "skip".
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import { OpsInputError } from "./opsTaskService.js";
 
 const NAME_MIN = 2;

@@ -1,4 +1,4 @@
-// services/opsEscalationService.js
+// services/ops/opsEscalationService.js
 //
 // Team (Operations Assistant) – Phase 2: AUTOMATIC overdue escalation. This
 // is different from the EXISTING manual escalation (an ops_reminders row
@@ -28,7 +28,7 @@
 //
 // No AI is used here, so nothing is charged to the owner's credits.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import { isOpsKilled } from "./opsSettingsService.js";
 import { getStaffById, getBusinessName } from "./opsService.js";
 import { dueLabel } from "./opsTaskService.js";

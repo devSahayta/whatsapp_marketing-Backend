@@ -1,4 +1,4 @@
-// services/opsNotifyService.js
+// services/ops/opsNotifyService.js
 //
 // Team (Operations Assistant) – how we reach a person on WhatsApp on our own
 // (new task, reminder, morning list, evening check-in, owner summary).
@@ -18,7 +18,7 @@
 // Templates live on the assistant's own WhatsApp account. Button taps come
 // back as payloads starting with "OPS:" (see opsButtonService.js).
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import {
   sendAssistantTextStrict,
   sendAssistantTemplate,
@@ -26,7 +26,7 @@ import {
   getSessionMessages,
   saveSessionMessages,
   normalizeWaId,
-} from "./samvaadikWaService.js";
+} from "../samvaadikWaService.js";
 
 // The ops_* templates were approved on Meta as English (US). The language
 // code must match exactly or Meta refuses the send.

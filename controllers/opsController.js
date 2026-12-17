@@ -11,17 +11,17 @@ import {
   setOpsEnabled,
   getSchedule,
   setSchedule,
-} from "../services/opsSettingsService.js";
+} from "../services/ops/opsSettingsService.js";
 import {
   listStaff,
   addStaff,
   reinviteStaff,
   updateStaff,
   removeStaffMember,
-} from "../services/opsService.js";
+} from "../services/ops/opsService.js";
 import { isAssistantConfigured } from "../services/samvaadikWaService.js";
-import { listTasksForDashboard } from "../services/opsDashboardService.js";
-import { listTaskPhotos, deletePhoto } from "../services/opsPhotoStore.js";
+import { listTasksForDashboard } from "../services/ops/opsDashboardService.js";
+import { listTaskPhotos, deletePhoto } from "../services/ops/opsPhotoStore.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

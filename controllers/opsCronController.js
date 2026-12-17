@@ -17,11 +17,11 @@
 //                                   already calls this endpoint and ignores
 //                                   any extra keys in the response.
 
-import { processDueReminders } from "../services/opsReminderService.js";
-import { planDigests } from "../services/opsDigestService.js";
-import { materializeDueRecurringTasks } from "../services/opsRecurringTaskService.js";
-import { runOverdueEscalationSweep } from "../services/opsEscalationService.js";
-import { cleanupExpiredPhotos } from "../services/opsPhotoStore.js";
+import { processDueReminders } from "../services/ops/opsReminderService.js";
+import { planDigests } from "../services/ops/opsDigestService.js";
+import { materializeDueRecurringTasks } from "../services/ops/opsRecurringTaskService.js";
+import { runOverdueEscalationSweep } from "../services/ops/opsEscalationService.js";
+import { cleanupExpiredPhotos } from "../services/ops/opsPhotoStore.js";
 
 function authorized(req) {
   const secret = process.env.CRON_SECRET;

@@ -48,13 +48,13 @@ import {
   opsPayloadOf,
   buttonLabelOf,
   handleOpsButton,
-} from "../services/opsButtonService.js";
-import { isOpsEnabled } from "../services/opsSettingsService.js";
-import { fastReplyForOwner } from "../services/opsFastReplyService.js";
-import { getBusinessName } from "../services/opsService.js";
+} from "../services/ops/opsButtonService.js";
+import { isOpsEnabled } from "../services/ops/opsSettingsService.js";
+import { fastReplyForOwner } from "../services/ops/opsFastReplyService.js";
+import { getBusinessName } from "../services/ops/opsService.js";
 import { resolveSender } from "../services/waIdentityService.js";
-import { reachOwner } from "../services/opsNotifyService.js";
-import { getStaffById } from "../services/opsService.js";
+import { reachOwner } from "../services/ops/opsNotifyService.js";
+import { getStaffById } from "../services/ops/opsService.js";
 
 // ── Dashboard endpoints (Kinde-authed) ──────────────────────────────────────
 

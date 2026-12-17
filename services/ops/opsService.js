@@ -1,4 +1,4 @@
-// services/opsService.js
+// services/ops/opsService.js
 //
 // Team (Operations Assistant) – staff management. Phase 1: add, list,
 // re-invite, change role, remove, and the consent steps a team member takes
@@ -7,13 +7,13 @@
 // Every function takes the OWNER's user_id as its first argument and filters
 // by it, so one business can never see or change another business's team.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import {
   normalizeWaId,
   getLinkByWaId,
   createStaffCode,
   clearSession,
-} from "./samvaadikWaService.js";
+} from "../samvaadikWaService.js";
 
 const NAME_MAX = 80;
 const MAX_STAFF = Number(process.env.OPS_MAX_STAFF) || 30;

@@ -1,4 +1,4 @@
-// services/opsAiService.js
+// services/ops/opsAiService.js
 //
 // The Team assistant: a small, task-only AI for team members and managers.
 // It is NOT the marketing assistant. It can only use the tools in
@@ -11,8 +11,8 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "crypto";
-import { ANTHROPIC_API_KEY } from "../config/anthropic.js";
-import { opsToolsFor, executeOpsTool } from "../agents/opsTools.js";
+import { ANTHROPIC_API_KEY } from "../../config/anthropic.js";
+import { opsToolsFor, executeOpsTool } from "../../agents/opsTools.js";
 import {
   chargeOpsStep,
   chargeOpsVoice,

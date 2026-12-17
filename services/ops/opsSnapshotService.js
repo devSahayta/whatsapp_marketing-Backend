@@ -1,4 +1,4 @@
-// services/opsSnapshotService.js
+// services/ops/opsSnapshotService.js
 //
 // A small, fresh "what is true right now" note that is put in front of the
 // Team assistant on EVERY message. It is read from the database by the

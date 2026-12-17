@@ -1,11 +1,11 @@
-// services/opsWeeklyReportService.js
+// services/ops/opsWeeklyReportService.js
 //
 // Phase 4: the weekly team report. Plain database numbers, no AI.
 //   - "week" / "report" fast replies and the ops_weekly_report tool
 //   - the Monday-morning message to the owner (ops_reminders kind "weekly"),
 //     planned here and sent by the existing reminder worker.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import { ownerWaIds } from "./opsNotifyService.js";
 import {
   safeTz,

@@ -1,4 +1,4 @@
-// services/opsButtonService.js
+// services/ops/opsButtonService.js
 //
 // Team (Operations Assistant) – what happens when someone taps a quick-reply
 // button on one of our ops_* templates (task list, reminder, check-in,
@@ -9,7 +9,7 @@
 // costs the owner credits. A tap also opens the 24-hour window, so the full
 // list can be sent as a normal message right after.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import { listTasks } from "./opsTaskService.js";
 import { markDoneFromButton } from "./opsReminderService.js";
 import { summaryData } from "./opsDigestService.js";

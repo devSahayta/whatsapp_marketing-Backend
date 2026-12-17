@@ -17,7 +17,7 @@ import {
   matchKeywordTrigger,
   matchImageTrigger,
 } from "../services/chatbotEngine.js";
-import { createNotification } from "../controllers/notificationController.js";
+import { createNotification } from "./notificationController.js";
 import { markCodOrderConfirmed } from "./woocommerceController.js";
 import { processAssistantInbound } from "./samvaadikWaController.js";
 import {

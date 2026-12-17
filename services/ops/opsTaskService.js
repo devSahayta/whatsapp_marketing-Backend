@@ -1,15 +1,15 @@
-// services/opsTaskService.js
+// services/ops/opsTaskService.js
 //
 // Team (Operations Assistant) – tasks and work updates. Every function takes
 // the OWNER's user_id first and filters by it, so a business can only ever
 // see its own tasks, updates and people. Who is acting (and their role) is
 // decided by the server from the WhatsApp number, never by the AI.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import {
   getSessionMessages,
   saveSessionMessages,
-} from "./samvaadikWaService.js";
+} from "../samvaadikWaService.js";
 import {
   reachStaff,
   reachOwner,

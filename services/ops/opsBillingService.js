@@ -1,4 +1,4 @@
-// services/opsBillingService.js
+// services/ops/opsBillingService.js
 //
 // Credit charging for the Team assistant. It follows EXACTLY the same rule as
 // the Samvaadik AI Assistant:
@@ -12,13 +12,13 @@
 // Uses the atomic database function deduct_credits_atomic, so two messages
 // arriving at the same moment can never spend the same credits twice.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import {
   usageToRealRupees,
   realRupeesToCredits,
   USAGE_MARKUP_MULTIPLIER,
-} from "../config/creditConfig.js";
-import { maybeAutoReloadCredits } from "./autoPayService.js";
+} from "../../config/creditConfig.js";
+import { maybeAutoReloadCredits } from "../autoPayService.js";
 
 /** Whole credits for one AI step (same helper the main assistant uses). */
 export function opsCreditsForStep(usage) {

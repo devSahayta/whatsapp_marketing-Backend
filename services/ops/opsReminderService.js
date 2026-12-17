@@ -1,4 +1,4 @@
-// services/opsReminderService.js
+// services/ops/opsReminderService.js
 //
 // Team (Operations Assistant) – Phase 3 reminders.
 //
@@ -17,7 +17,7 @@
 //
 // No AI is used here, so nothing is charged to the owner's credits.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import { isOpsKilled } from "./opsSettingsService.js";
 import { getBusinessName } from "./opsService.js";
 import { taskHasPhoto } from "./opsPhotoStore.js";

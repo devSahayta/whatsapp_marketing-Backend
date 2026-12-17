@@ -34,9 +34,9 @@ if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
 }
 
 const { supabase } = await import("../config/supabase.js");
-const { getStaffById } = await import("../services/opsService.js");
-const recurringSvc = await import("../services/opsRecurringTaskService.js");
-const checklistSvc = await import("../services/opsChecklistService.js");
+const { getStaffById } = await import("../services/ops/opsService.js");
+const recurringSvc = await import("../services/ops/opsRecurringTaskService.js");
+const checklistSvc = await import("../services/ops/opsChecklistService.js");
 
 let passed = 0;
 let failed = 0;

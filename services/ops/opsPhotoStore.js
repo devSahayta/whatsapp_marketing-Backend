@@ -1,4 +1,4 @@
-// services/opsPhotoStore.js
+// services/ops/opsPhotoStore.js
 //
 // Team (Operations Assistant) – photo proof storage.
 //
@@ -13,8 +13,8 @@
 // Pure database / storage work: no AI, no credits.
 
 import { randomUUID } from "crypto";
-import { supabase } from "../config/supabase.js";
-import { uploadAssistantMedia } from "./samvaadikWaService.js";
+import { supabase } from "../../config/supabase.js";
+import { uploadAssistantMedia } from "../samvaadikWaService.js";
 
 export const PROOF_BUCKET = process.env.OPS_PROOF_BUCKET || "ops-proof";
 export const PHOTO_MAX_BYTES = 5 * 1024 * 1024; // WhatsApp's own image limit

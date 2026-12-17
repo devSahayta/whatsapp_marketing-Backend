@@ -1,4 +1,4 @@
-// services/opsRecurringTaskService.js
+// services/ops/opsRecurringTaskService.js
 //
 // Team (Operations Assistant) – Phase 2: recurring tasks, e.g. "every
 // morning at 9, Ravi cleans the showcase". A recurring task is just a
@@ -15,7 +15,7 @@
 // ops_pause_recurring_task tool CALLS go through the normal AI loop and are
 // billed the same way every other AI step already is.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import {
   OpsInputError,
   PRIORITIES,

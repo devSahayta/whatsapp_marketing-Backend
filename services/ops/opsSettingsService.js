@@ -1,4 +1,4 @@
-// services/opsSettingsService.js
+// services/ops/opsSettingsService.js
 //
 // On/off switch for the Team (Operations Assistant) feature.
 // Kept in its own tiny file so both the WhatsApp linking service and the
@@ -10,7 +10,7 @@
 //   2. ops_settings.enabled     – per-account flag, OFF by default.
 //   3. OPS_KILL_SWITCH=1 (env)  – turns the feature off for everyone at once.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 
 export function isOpsKilled() {
   return process.env.OPS_KILL_SWITCH === "1";

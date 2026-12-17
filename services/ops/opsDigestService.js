@@ -1,4 +1,4 @@
-// services/opsDigestService.js
+// services/ops/opsDigestService.js
 //
 // Team (Operations Assistant) – Phase 3 daily messages:
 //   morning  – each person's open tasks           (ops_settings.morning_time)
@@ -19,7 +19,7 @@
 //
 // No AI is used here, so nothing is charged to the owner's credits.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import { isOpsKilled } from "./opsSettingsService.js";
 import { dueLabel } from "./opsTaskService.js";
 import { firstName, OPS_PAYLOAD, ownerWaIds } from "./opsNotifyService.js";

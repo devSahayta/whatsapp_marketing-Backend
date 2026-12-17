@@ -1,4 +1,4 @@
-// services/opsFastReplyService.js
+// services/ops/opsFastReplyService.js
 //
 // Team (Operations Assistant), Phase 5: fast replies.
 // Very simple messages are answered straight from the database, WITHOUT the

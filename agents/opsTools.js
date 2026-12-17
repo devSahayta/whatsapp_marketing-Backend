@@ -30,36 +30,36 @@ import {
   notifyTaskCreator,
   formatIst,
   dueLabel,
-} from "../services/opsTaskService.js";
+} from "../services/ops/opsTaskService.js";
 import {
   createReminder,
   listReminders,
   cancelReminder,
-} from "../services/opsReminderService.js";
-import { getStaffById } from "../services/opsService.js";
-import { firstName, OPS_PAYLOAD } from "../services/opsNotifyService.js";
-import { taskHasPhoto } from "../services/opsPhotoStore.js";
+} from "../services/ops/opsReminderService.js";
+import { getStaffById } from "../services/ops/opsService.js";
+import { firstName, OPS_PAYLOAD } from "../services/ops/opsNotifyService.js";
+import { taskHasPhoto } from "../services/ops/opsPhotoStore.js";
 import {
   findOpenTask,
   assigneeName,
   reassignTask,
   rescheduleTask,
   cancelTask,
-} from "../services/opsTaskChangeService.js";
-import { weeklyData, weeklyText } from "../services/opsWeeklyReportService.js";
-import * as taskService from "../services/opsTaskService.js";
+} from "../services/ops/opsTaskChangeService.js";
+import { weeklyData, weeklyText } from "../services/ops/opsWeeklyReportService.js";
+import * as taskService from "../services/ops/opsTaskService.js";
 import {
   createRecurringTask,
   listRecurringTasks,
   resolveRecurringTask,
   setRecurringStatus,
-} from "../services/opsRecurringTaskService.js";
+} from "../services/ops/opsRecurringTaskService.js";
 import {
   createChecklist,
   listChecklists,
   resolveChecklist,
   startChecklistRun,
-} from "../services/opsChecklistService.js";
+} from "../services/ops/opsChecklistService.js";
 
 const TASK_REF = {
   type: "string",

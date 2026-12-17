@@ -1,4 +1,4 @@
-// services/opsPausedService.js
+// services/ops/opsPausedService.js
 //
 // Team (Operations Assistant), Phase 5: tell the OWNER when the team
 // assistant stops because their credits have run out.
@@ -13,7 +13,7 @@
 //
 // No AI is used, so nothing is charged.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import { reachOwner } from "./opsNotifyService.js";
 
 export const OPS_PAUSED_TYPE = "ops_paused";

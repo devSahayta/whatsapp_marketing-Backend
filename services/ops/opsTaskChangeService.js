@@ -1,4 +1,4 @@
-// services/opsTaskChangeService.js
+// services/ops/opsTaskChangeService.js
 //
 // Phase 4: move a task to someone else, change its due time, or cancel it.
 // Like opsTaskService, every function takes the OWNER's user_id first and
@@ -7,7 +7,7 @@
 // A change is written with a conditional update (the task must still look the
 // way we read it), so two messages arriving together can't both apply.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import {
   OpsInputError,
   dueLabel,

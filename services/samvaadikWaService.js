@@ -19,7 +19,7 @@ import {
   uploadBinaryToSession,
   uploadMediaForMessage,
 } from "./whatsappTemplateService.js";
-import { isOpsEnabled } from "./opsSettingsService.js";
+import { isOpsEnabled } from "./ops/opsSettingsService.js";
 import {
   isBsuid,
   recipientField,

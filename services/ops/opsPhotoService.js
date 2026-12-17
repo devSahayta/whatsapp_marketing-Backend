@@ -1,4 +1,4 @@
-// services/opsPhotoService.js
+// services/ops/opsPhotoService.js
 //
 // Team (Operations Assistant) – photo proof on WhatsApp.
 //
@@ -23,7 +23,7 @@ import {
   getMediaAttachment,
   setMediaAttachment,
   clearMediaAttachment,
-} from "./samvaadikWaService.js";
+} from "../samvaadikWaService.js";
 import { listTasks, addUpdate } from "./opsTaskService.js";
 import { markDoneFromButton } from "./opsReminderService.js";
 import { matchFastCommand, normalizeCommand } from "./opsFastReplyService.js";

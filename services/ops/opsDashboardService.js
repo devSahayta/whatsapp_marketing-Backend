@@ -1,4 +1,4 @@
-// services/opsDashboardService.js
+// services/ops/opsDashboardService.js
 //
 // Team (Operations Assistant) – Phase 5: read-only task list for the owner's
 // dashboard (Team page → Tasks tab). Nothing here changes data.
@@ -12,7 +12,7 @@
 //
 // Every query is limited to the signed-in owner's own tasks.
 
-import { supabase } from "../config/supabase.js";
+import { supabase } from "../../config/supabase.js";
 import { safeTz, localNow, dayStartUtc } from "./opsDigestService.js";
 import { photoCounts } from "./opsPhotoStore.js";
 
