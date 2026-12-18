@@ -11,7 +11,15 @@ import {
   setOpsEnabled,
   getSchedule,
   setSchedule,
+  getLimits,
+  setLimits,
+  INDUSTRIES,
+  LANGUAGES,
 } from "../services/ops/opsSettingsService.js";
+import {
+  listFeaturesForOwner,
+  setFeature,
+} from "../services/ops/opsFeatureService.js";
 import {
   listStaff,
   addStaff,
@@ -122,10 +130,15 @@ export const createStaff = async (req, res) => {
 export const patchStaff = async (req, res) => {
   try {
     if (!(await requireEnabled(req, res))) return;
-    const { name, role } = req.body || {};
+    const { name, role, daily_msg_cap, quiet_mode, quiet_start, quiet_end } =
+      req.body || {};
     const staff = await updateStaff(req.user.user_id, req.params.staff_id, {
       name,
       role,
+      daily_msg_cap,
+      quiet_mode,
+      quiet_start,
+      quiet_end,
     });
     return res.json({ success: true, staff });
   } catch (err) {
@@ -217,5 +230,66 @@ export const removeTaskPhoto = async (req, res) => {
     return res.json({ success: true, ...result });
   } catch (err) {
     return fail(res, err, "removeTaskPhoto");
+  }
+};
+
+// ── Phase 6: Settings tab (features, message limits, business profile) ────
+
+export const getFeatures = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    return res.json({
+      success: true,
+      features: await listFeaturesForOwner(req.user.user_id),
+    });
+  } catch (err) {
+    return fail(res, err, "getFeatures");
+  }
+};
+
+export const updateFeature = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    if (typeof req.body?.enabled !== "boolean") {
+      return res
+        .status(400)
+        .json({ success: false, error: "enabled must be true or false." });
+    }
+    await setFeature(
+      req.user.user_id,
+      req.params.key,
+      req.body.enabled,
+      req.user.user_id,
+    );
+    return res.json({
+      success: true,
+      features: await listFeaturesForOwner(req.user.user_id),
+    });
+  } catch (err) {
+    return fail(res, err, "updateFeature");
+  }
+};
+
+export const getLimitSettings = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    return res.json({
+      success: true,
+      limits: await getLimits(req.user.user_id),
+      industries: INDUSTRIES,
+      languages: LANGUAGES,
+    });
+  } catch (err) {
+    return fail(res, err, "getLimitSettings");
+  }
+};
+
+export const updateLimitSettings = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    const limits = await setLimits(req.user.user_id, req.body || {});
+    return res.json({ success: true, limits });
+  } catch (err) {
+    return fail(res, err, "updateLimitSettings");
   }
 };

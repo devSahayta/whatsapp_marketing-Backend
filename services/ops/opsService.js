@@ -14,10 +14,14 @@ import {
   createStaffCode,
   clearSession,
 } from "../samvaadikWaService.js";
+import { cleanCap, cleanTime } from "./opsSettingsService.js";
 
 const NAME_MAX = 80;
 const MAX_STAFF = Number(process.env.OPS_MAX_STAFF) || 30;
 const ROLES = ["manager", "staff"];
+// Phase 6: each person's own message limits come back with them.
+const STAFF_FIELDS =
+  "staff_id, name, phone, role, status, consent_at, created_at, daily_msg_cap, quiet_start, quiet_end";
 
 function opsError(code, message, status = 400) {
   const err = new Error(message);
@@ -66,7 +70,7 @@ async function getOwnedStaff(owner_user_id, staff_id) {
 export async function listStaff(owner_user_id) {
   const { data, error } = await supabase
     .from("ops_staff")
-    .select("staff_id, name, phone, role, status, consent_at, created_at")
+    .select(STAFF_FIELDS)
     .eq("owner_user_id", owner_user_id)
     .neq("status", "removed")
     .order("created_at", { ascending: true });
@@ -163,7 +167,11 @@ export async function reinviteStaff(owner_user_id, staff_id) {
   return { staff, invite: inviteFor(staff.name, businessName, code) };
 }
 
-export async function updateStaff(owner_user_id, staff_id, { name, role }) {
+export async function updateStaff(
+  owner_user_id,
+  staff_id,
+  { name, role, daily_msg_cap, quiet_mode, quiet_start, quiet_end },
+) {
   const staff = await getOwnedStaff(owner_user_id, staff_id);
   if (staff.status === "removed") {
     throw opsError("STAFF_NOT_FOUND", "Team member not found.", 404);
@@ -179,12 +187,36 @@ export async function updateStaff(owner_user_id, staff_id, { name, role }) {
       throw opsError("BAD_ROLE", "Role must be manager or staff.");
     patch.role = role;
   }
+  // Phase 6: this person's own message limits. null = the business default.
+  if (daily_msg_cap !== undefined) {
+    patch.daily_msg_cap =
+      daily_msg_cap === null || daily_msg_cap === "" ? null : cleanCap(daily_msg_cap);
+  }
+  if (quiet_mode !== undefined) {
+    if (quiet_mode === "default") {
+      patch.quiet_start = null;
+      patch.quiet_end = null;
+    } else if (quiet_mode === "off") {
+      // the same start and end = no quiet hours for this person
+      patch.quiet_start = "00:00:00";
+      patch.quiet_end = "00:00:00";
+    } else if (quiet_mode === "custom") {
+      const s = cleanTime(quiet_start);
+      const e = cleanTime(quiet_end);
+      if (s === e)
+        throw opsError("BAD_QUIET", "Quiet hours must start and end at different times.");
+      patch.quiet_start = `${s}:00`;
+      patch.quiet_end = `${e}:00`;
+    } else {
+      throw opsError("BAD_QUIET", "Choose default, custom or off for quiet hours.");
+    }
+  }
   const { data, error } = await supabase
     .from("ops_staff")
     .update(patch)
     .eq("staff_id", staff_id)
     .eq("owner_user_id", owner_user_id)
-    .select("staff_id, name, phone, role, status, consent_at, created_at")
+    .select(STAFF_FIELDS)
     .single();
   if (error) throw error;
   if (patch.role) {

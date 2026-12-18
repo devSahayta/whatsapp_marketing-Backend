@@ -46,7 +46,18 @@ export async function getOpsBalance(owner_user_id) {
 async function deductAndLog(
   owner_user_id,
   amount,
-  { turnId, step, tools, tag, realRupees },
+  {
+    turnId,
+    step,
+    tools,
+    tag,
+    realRupees,
+    kind = "ai_step",
+    staffId = null,
+    wamid = null,
+    metaRupees = null,
+    description = null,
+  },
 ) {
   try {
     const { data: balance, error } = await supabase.rpc(
@@ -70,7 +81,9 @@ async function deductAndLog(
       };
     }
 
-    const { error: ledgerErr } = await supabase
+    // Phase 6: every charge also says what it was for (kind), who caused it
+    // and its real cost, so each charge type can be reported on its own.
+    const { data: ledgerRow, error: ledgerErr } = await supabase
       .from("credit_transactions")
       .insert({
         user_id: owner_user_id,
@@ -78,8 +91,18 @@ async function deductAndLog(
         status: "completed",
         credits: -amount,
         balance_after: Number(balance),
-        description: `Team assistant usage [[t=${turnId || "ops"};s=${step};tools=${(tools || []).join(",")}]]`,
-      });
+        description:
+          description ||
+          `Team assistant usage [[t=${turnId || "ops"};s=${step};tools=${(tools || []).join(",")}]]`,
+        kind,
+        staff_id: staffId || null,
+        wamid: wamid || null,
+        real_cost_rupees:
+          kind === "meta_template" ? null : Number(realRupees || 0),
+        meta_cost_rupees: metaRupees === null ? null : Number(metaRupees),
+      })
+      .select("transaction_id")
+      .maybeSingle();
     if (ledgerErr) {
       console.error(
         "[OpsBilling] ledger write failed (credits WERE deducted):",
@@ -98,6 +121,7 @@ async function deductAndLog(
       balance: Number(balance),
       depleted: false,
       realRupees,
+      transaction_id: ledgerRow?.transaction_id || null,
     };
   } catch (err) {
     console.error(`${tag} charge failed (NOT charged):`, err);
@@ -109,7 +133,7 @@ async function deductAndLog(
 export async function chargeOpsStep(
   owner_user_id,
   usage,
-  { turnId, step = 1, tools = [] } = {},
+  { turnId, step = 1, tools = [], staffId = null } = {},
 ) {
   const realRupees = usageToRealRupees(usage);
   const amount = realRupees > 0 ? realRupeesToCredits(realRupees) : 0;
@@ -129,6 +153,8 @@ export async function chargeOpsStep(
     tools,
     tag,
     realRupees,
+    kind: "ai_step",
+    staffId,
   });
 }
 
@@ -139,7 +165,7 @@ export async function chargeOpsStep(
  */
 export async function chargeOpsVoice(
   owner_user_id,
-  { realRupees, seconds = 0, provider = "", turnId } = {},
+  { realRupees, seconds = 0, provider = "", turnId, staffId = null } = {},
 ) {
   const amount = realRupees > 0 ? realRupeesToCredits(realRupees) : 1;
   const tag = `[OpsAI][billing] owner=${owner_user_id} turn=${turnId || "ops"} step=0`;
@@ -155,5 +181,37 @@ export async function chargeOpsVoice(
     tools: ["voice_note"],
     tag,
     realRupees: real,
+    kind: "voice",
+    staffId,
+  });
+}
+
+/**
+ * Meta's fee for ONE template the Team assistant sent on the shared number
+ * (Phase 6, see opsMetaFeeService). `credits` is already worked out with the
+ * same rule (real price x 2, rounded up, min 1). Shows in the same usage list
+ * as its own row.
+ */
+export async function chargeOpsMetaFee(
+  owner_user_id,
+  { credits, metaRupees, staffId = null, wamid, templateName, category } = {},
+) {
+  const tag = `[OpsAI][billing] owner=${owner_user_id} meta-fee`;
+  console.log(
+    `${tag} template=${templateName} category=${category} ` +
+      `metaCost=\u20B9${Number(metaRupees || 0).toFixed(4)} x${USAGE_MARKUP_MULTIPLIER} ` +
+      `creditsCharged=${credits} wamid=${wamid}`,
+  );
+  return deductAndLog(owner_user_id, credits, {
+    turnId: "tpl",
+    step: 0,
+    tools: [`template:${templateName}`],
+    tag,
+    realRupees: 0,
+    kind: "meta_template",
+    staffId,
+    wamid,
+    metaRupees,
+    description: `Team assistant WhatsApp message fee (${templateName}, ${category}) [[t=tpl-${String(wamid || "").slice(-8)};s=0;tools=template:${templateName}]]`,
   });
 }

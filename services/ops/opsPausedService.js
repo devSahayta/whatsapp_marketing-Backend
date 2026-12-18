@@ -60,11 +60,15 @@ export async function alertOwnerTeamPaused({ owner_user_id, staffName }) {
     });
     if (insErr) throw insErr;
 
-    const wa = await reachOwner(owner_user_id, {
-      text:
-        `Your team assistant is paused because your Samvaadik credits are used up. ` +
-        `${who} just tried to use it.\n\nTop up credits to start it again: ${SITE_URL}/pricing`,
-    });
+    const wa = await reachOwner(
+      owner_user_id,
+      {
+        text:
+          `Your team assistant is paused because your Samvaadik credits are used up. ` +
+          `${who} just tried to use it.\n\nTop up credits to start it again: ${SITE_URL}/pricing`,
+      },
+      { urgent: true }, // Phase 6: owner alert, never held
+    );
     console.log(
       `[OpsPaused] owner=${owner_user_id} dashboard alert added; whatsapp=${wa.ok ? wa.via : `not sent (${wa.error})`}`,
     );

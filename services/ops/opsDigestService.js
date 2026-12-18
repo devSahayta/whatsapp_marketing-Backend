@@ -480,7 +480,22 @@ export async function summaryData({
       : "Everyone sent an update today.",
   );
 
+  // Phase 6: automatic messages that waited for quiet hours / the daily limit.
+  let held = 0;
+  try {
+    const { heldToday } = await import("./opsLimitsService.js");
+    held = await heldToday(owner_user_id, now, theDay);
+  } catch (err) {
+    console.error("[OpsDigest] held count failed:", err.message);
+  }
+  if (held) {
+    sections.push(
+      `${held} automatic message${held === 1 ? "" : "s"} held (quiet hours or daily limit). They go out when allowed.`,
+    );
+  }
+
   return {
+    held,
     day: theDay,
     staffCount: staff.length,
     done: done.length,
@@ -504,7 +519,8 @@ export async function buildSummary({ owner_user_id, business, timezone }) {
         String(s.done),
         String(s.open),
         String(s.overdue),
-        `${s.updatedCount} of ${s.staffCount} people`,
+        `${s.updatedCount} of ${s.staffCount} people` +
+          (s.held ? ` (${s.held} held)` : ""),
       ],
       payloads: [OPS_PAYLOAD.summary(s.day)],
     },

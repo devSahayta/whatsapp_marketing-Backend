@@ -21,6 +21,10 @@ import { createNotification } from "./notificationController.js";
 import { markCodOrderConfirmed } from "./woocommerceController.js";
 import { processAssistantInbound } from "./samvaadikWaController.js";
 import {
+  chargeFromStatuses,
+  handleTemplateCategoryUpdate,
+} from "../services/ops/opsMetaFeeService.js";
+import {
   bsuidOfMessage,
   getLinkByBsuid,
 } from "../services/waIdentityService.js";
@@ -680,6 +684,17 @@ export const handleIncomingMessage = async (req, res) => {
     return res.sendStatus(200);
   }
 
+  // Phase 6: Meta moved a template to another category (e.g. utility ->
+  // marketing). This payload has no phone_number_id, so it is handled here.
+  if (change?.field === "template_category_update") {
+    try {
+      await handleTemplateCategoryUpdate(wabaId, value);
+    } catch (err) {
+      console.error("Template category webhook handler error:", err);
+    }
+    return res.sendStatus(200);
+  }
+
   if (!wabaId || !phoneNumberId) {
     console.error("❌ Missing WABA ID or phone_number_id");
     return res.sendStatus(200);
@@ -714,6 +729,25 @@ export const handleIncomingMessage = async (req, res) => {
   //   console.log("ℹ️ Status notification received:", value.statuses[0]?.status);
   //   return res.sendStatus(200);
   // }
+
+  // Phase 6: Team assistant template messages are charged (Meta fee x2) when
+  // Meta says they were delivered, with the category Meta actually billed.
+  // Only for our own recorded sends, each at most once.
+  if (
+    value?.statuses &&
+    process.env.ASSISTANT_PHONE_NUMBER_ID &&
+    phoneNumberId === process.env.ASSISTANT_PHONE_NUMBER_ID
+  ) {
+    if (isValidMetaSignature(req)) {
+      try {
+        await chargeFromStatuses(value.statuses);
+      } catch (err) {
+        console.error("[OpsMetaFee] status charge failed:", err);
+      }
+    } else {
+      console.warn("[OpsMetaFee] status webhook with invalid signature: not charged");
+    }
+  }
 
   if (value?.statuses) {
     for (const statusObj of value.statuses) {

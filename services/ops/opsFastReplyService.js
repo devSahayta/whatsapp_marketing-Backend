@@ -21,6 +21,7 @@ import { listTasks } from "./opsTaskService.js";
 import { markDoneFromButton } from "./opsReminderService.js";
 import { summaryData } from "./opsDigestService.js";
 import { weeklyData, weeklyText } from "./opsWeeklyReportService.js";
+import { isFeatureOn } from "./opsFeatureService.js";
 import {
   myTasksText,
   teamTasksText,
@@ -191,6 +192,7 @@ export async function fastReplyForTeam({
   }
   if (cmd.kind === "week") {
     if (role !== "manager") return null;
+    if (!(await isFeatureOn(owner_user_id, "weekly_report"))) return null;
     return weeklyText(await weeklyData(owner_user_id, { period: cmd.period }));
   }
   if (cmd.kind !== "done") return null; // "summary" from staff: let the AI answer
@@ -257,6 +259,7 @@ export async function fastReplyForOwner({ owner_user_id, business, text }) {
   if (cmd.kind === "week") {
     // A bare "report" from the owner may mean a campaign report: AI decides.
     if (normalizeCommand(text) === "report") return null;
+    if (!(await isFeatureOn(owner_user_id, "weekly_report"))) return null;
     return weeklyText(
       await weeklyData(owner_user_id, { period: cmd.period }),
       business,

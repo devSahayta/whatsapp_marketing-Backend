@@ -17,6 +17,13 @@
 //
 // Templates live on the assistant's own WhatsApp account. Button taps come
 // back as payloads starting with "OPS:" (see opsButtonService.js).
+//
+// Phase 6: every message sent here is one the assistant sends ON ITS OWN, so
+// it first passes the person's limits (quiet hours, daily cap; see
+// opsLimitsService). A message that may not go yet waits as a "held" row in
+// ops_reminders and the every-minute job sends it later. Every template sent
+// is recorded, so Meta's fee is charged once Meta reports it delivered
+// (opsMetaFeeService).
 
 import { supabase } from "../../config/supabase.js";
 import {
@@ -27,6 +34,8 @@ import {
   saveSessionMessages,
   normalizeWaId,
 } from "../samvaadikWaService.js";
+import { checkSend } from "./opsLimitsService.js";
+import { recordTemplateSend } from "./opsMetaFeeService.js";
 
 // The ops_* templates were approved on Meta as English (US). The language
 // code must match exactly or Meta refuses the send.
@@ -113,7 +122,7 @@ export function isWindowOpen(lastInboundAt, now = Date.now()) {
 async function activeLink(wa_id) {
   const { data, error } = await supabase
     .from("samvaadik_wa_links")
-    .select("link_id, last_inbound_at")
+    .select("link_id, last_inbound_at, user_id, role, staff_id, wa_id")
     .eq("wa_id", wa_id)
     .eq("status", "active")
     .maybeSingle();
@@ -135,6 +144,24 @@ async function rememberSent(link_id, text) {
 }
 
 /**
+ * Keeps a message that may not go now (quiet hours / daily cap) in the queue,
+ * to be sent at `until` by the every-minute job (kind "held").
+ */
+async function holdMessage(link, wa_id, message, until) {
+  const { text, template, image } = message;
+  const { error } = await supabase.from("ops_reminders").insert({
+    owner_user_id: link.user_id,
+    staff_id: link.staff_id || null,
+    kind: "held",
+    remind_at: until,
+    held_from: new Date().toISOString(),
+    message: String(text || template?.name || "message").slice(0, 300),
+    payload: { wa_id, text: text || null, template: template || null, image: image || null },
+  });
+  if (error) throw error;
+}
+
+/**
  * Sends to one WhatsApp number: full text if the 24-hour window is open,
  * otherwise the template. Never throws.
  *
@@ -145,14 +172,38 @@ async function rememberSent(link_id, text) {
  *   image    : a Meta media id. With the window open the image is sent with
  *              `text` as its caption (instead of a plain text message).
  *
- * Returns { ok, via: "text"|"template", wamid } or { ok:false, error }.
+ * Options (Phase 6):
+ *   urgent : skip quiet hours and the daily cap (escalations, owner alerts)
+ *   queued : the caller is the reminders queue and keeps the row itself; a
+ *            message that must wait comes back as { ok:false, held:true, until }
+ *            instead of being added to the queue again
+ *
+ * Returns { ok, via: "text"|"image"|"template", wamid }, { ok:true, held:true,
+ * via:"held", until } (waits in the queue) or { ok:false, error }.
  */
-export async function reachNumber(rawWaId, { text, template, image } = {}) {
+export async function reachNumber(
+  rawWaId,
+  message = {},
+  { urgent = false, queued = false } = {},
+) {
+  const { text, template, image } = message;
   const wa_id = normalizeWaId(rawWaId);
   if (!wa_id) return { ok: false, error: "no phone number" };
   try {
     const link = await activeLink(wa_id);
     if (!link) return { ok: false, error: "not connected on WhatsApp" };
+
+    const limit = await checkSend(link, { urgent });
+    if (!limit.allow) {
+      if (queued) {
+        return { ok: false, held: true, reason: limit.reason, until: limit.until };
+      }
+      await holdMessage(link, wa_id, message, limit.until);
+      console.log(
+        `[OpsNotify] held (${limit.reason}) for ${link.staff_id || "owner"} until ${limit.until}`,
+      );
+      return { ok: true, held: true, via: "held", reason: limit.reason, until: limit.until };
+    }
 
     if (text && isWindowOpen(link.last_inbound_at)) {
       const r = image
@@ -184,6 +235,12 @@ export async function reachNumber(rawWaId, { text, template, image } = {}) {
       headerImageId: template.headerImageId || null,
     });
     if (!r.ok) return { ok: false, error: r.error, code: r.code };
+    await recordTemplateSend({
+      link,
+      wa_id,
+      template_name: template.name,
+      wamid: r.wamid,
+    });
     if (def) await rememberSent(link.link_id, def.text(params));
     return { ok: true, via: "template", wamid: r.wamid || null };
   } catch (err) {
@@ -193,11 +250,11 @@ export async function reachNumber(rawWaId, { text, template, image } = {}) {
 }
 
 /** Same as reachNumber, for an ops_staff row (must be active). */
-export async function reachStaff(staff, message) {
+export async function reachStaff(staff, message, opts) {
   if (!staff || staff.status === "removed" || staff.status === "invited") {
     return { ok: false, error: "not an active team member" };
   }
-  return reachNumber(staff.phone, message);
+  return reachNumber(staff.phone, message, opts);
 }
 
 /** The owner's linked WhatsApp numbers (owner role only). */
@@ -213,13 +270,13 @@ export async function ownerWaIds(owner_user_id) {
 }
 
 /** Sends to every number the owner linked. ok = at least one went out. */
-export async function reachOwner(owner_user_id, message) {
+export async function reachOwner(owner_user_id, message, opts) {
   const ids = await ownerWaIds(owner_user_id);
   if (!ids.length) return { ok: false, error: "owner has no linked WhatsApp" };
   let first = null;
   let lastErr = null;
   for (const id of ids) {
-    const r = await reachNumber(id, message);
+    const r = await reachNumber(id, message, opts);
     if (r.ok && !first) first = r;
     if (!r.ok) lastErr = r;
   }

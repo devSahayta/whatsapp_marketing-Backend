@@ -236,6 +236,9 @@ export async function buildWeekly({ owner_user_id, business, timezone }) {
  */
 export async function planWeekly(s, now = new Date()) {
   if (s.weekly_report_enabled !== true) return null; // also: migration not run yet
+  // Phase 6: the "Weekly report" feature switched off = no Monday report.
+  const { isFeatureOn } = await import("./opsFeatureService.js");
+  if (!(await isFeatureOn(s.owner_user_id, "weekly_report"))) return null;
   const tz = safeTz(s.timezone);
   const local = localNow(tz, now);
   if (weekdayOf(local.day) !== Number(s.weekly_report_day ?? 1)) return null;

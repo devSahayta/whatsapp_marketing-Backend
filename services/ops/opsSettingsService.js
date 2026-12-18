@@ -148,3 +148,130 @@ export async function setSchedule(owner_user_id, input = {}) {
   if (error) throw error;
   return shapeSchedule(data);
 }
+
+// ── Message limits and business profile (Phase 6) ──────────────────────────
+// Quiet hours: no unprompted messages between quiet_start and quiet_end
+// (business timezone). Daily cap: unprompted messages per team member per
+// day. Off = quiet_start/quiet_end empty. Each person can have their own on
+// ops_staff (see opsService.updateStaff); empty there = these defaults.
+
+const CAP_MIN = 1;
+const CAP_MAX = 100;
+
+export const INDUSTRIES = [
+  "jewellery",
+  "retail",
+  "restaurant",
+  "salon",
+  "clinic",
+  "coaching",
+  "gym",
+  "services",
+  "manufacturing",
+  "distribution",
+  "other",
+];
+export const LANGUAGES = ["en", "hi", "hinglish"];
+
+function settingError(code, message) {
+  const err = new Error(message);
+  err.status = 400;
+  err.code = code;
+  return err;
+}
+
+/** "HH:MM" or throws. */
+export function cleanTime(v) {
+  const t = String(v ?? "").trim();
+  if (!TIME_RE.test(t)) throw settingError("BAD_TIME", "Please enter a valid time.");
+  return t.slice(0, 5);
+}
+
+/** A cap 1-100 or throws. */
+export function cleanCap(v) {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < CAP_MIN || n > CAP_MAX) {
+    throw settingError(
+      "BAD_CAP",
+      `The daily limit must be a whole number from ${CAP_MIN} to ${CAP_MAX}.`,
+    );
+  }
+  return n;
+}
+
+const hhmmOrNull = (t) => (t ? String(t).slice(0, 5) : null);
+
+function shapeLimits(row) {
+  const qs = hhmmOrNull(row?.quiet_start);
+  const qe = hhmmOrNull(row?.quiet_end);
+  return {
+    daily_msg_cap: row?.daily_msg_cap ?? 10,
+    quiet_enabled: !!qs && !!qe && qs !== qe,
+    quiet_start: qs || "21:00",
+    quiet_end: qe || "08:00",
+    industry: row?.industry || null,
+    default_language: row?.default_language || "en",
+  };
+}
+
+const LIMIT_FIELDS =
+  "daily_msg_cap, quiet_start, quiet_end, industry, default_language";
+
+export async function getLimits(owner_user_id) {
+  const { data, error } = await supabase
+    .from("ops_settings")
+    .select(LIMIT_FIELDS)
+    .eq("owner_user_id", owner_user_id)
+    .maybeSingle();
+  if (error) throw error;
+  return shapeLimits(data);
+}
+
+/**
+ * Saves only the fields given:
+ *   daily_msg_cap (1-100), quiet_enabled (bool), quiet_start / quiet_end
+ *   ("HH:MM"), industry (one of INDUSTRIES or null), default_language.
+ */
+export async function setLimits(owner_user_id, input = {}) {
+  const patch = {};
+  if (input.daily_msg_cap !== undefined) patch.daily_msg_cap = cleanCap(input.daily_msg_cap);
+  if (input.quiet_enabled === false) {
+    patch.quiet_start = null;
+    patch.quiet_end = null;
+  } else if (
+    input.quiet_enabled === true ||
+    input.quiet_start !== undefined ||
+    input.quiet_end !== undefined
+  ) {
+    const cur = await getLimits(owner_user_id);
+    const s = cleanTime(input.quiet_start ?? cur.quiet_start);
+    const e = cleanTime(input.quiet_end ?? cur.quiet_end);
+    if (s === e) {
+      throw settingError("BAD_QUIET", "Quiet hours must start and end at different times.");
+    }
+    patch.quiet_start = `${s}:00`;
+    patch.quiet_end = `${e}:00`;
+  }
+  if (input.industry !== undefined) {
+    const v = input.industry ? String(input.industry).toLowerCase() : null;
+    if (v && !INDUSTRIES.includes(v)) throw settingError("BAD_INDUSTRY", "Please choose a business type from the list.");
+    patch.industry = v;
+  }
+  if (input.default_language !== undefined) {
+    const v = String(input.default_language || "").toLowerCase();
+    if (!LANGUAGES.includes(v)) throw settingError("BAD_LANGUAGE", "Please choose a language from the list.");
+    patch.default_language = v;
+  }
+  if (!Object.keys(patch).length) return getLimits(owner_user_id);
+  patch.updated_at = new Date().toISOString();
+  const { data, error } = await supabase
+    .from("ops_settings")
+    .update(patch)
+    .eq("owner_user_id", owner_user_id)
+    .select(LIMIT_FIELDS)
+    .maybeSingle();
+  if (error) throw error;
+  const { forgetLimits } = await import("./opsLimitsService.js");
+  forgetLimits(owner_user_id);
+  return shapeLimits(data);
+}

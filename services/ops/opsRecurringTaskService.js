@@ -27,6 +27,7 @@ import {
   OPS_PAYLOAD,
 } from "./opsNotifyService.js";
 import { isOpsKilled } from "./opsSettingsService.js";
+import { isFeatureOn } from "./opsFeatureService.js";
 import { safeTz, localNow, minutesOf } from "./opsDigestService.js";
 
 const TITLE_MIN = 3;
@@ -252,6 +253,8 @@ export async function materializeDueRecurringTasks({ now = new Date() } = {}) {
 
   for (const s of settings || []) {
     try {
+      // Phase 6: "Repeating tasks" switched off = none are created.
+      if (!(await isFeatureOn(s.owner_user_id, "recurring"))) continue;
       const tz = safeTz(s.timezone);
       const local = localNow(tz, now);
       const weekday = weekdayOfDay(local.day);

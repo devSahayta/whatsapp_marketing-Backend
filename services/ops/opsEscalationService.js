@@ -30,6 +30,7 @@
 
 import { supabase } from "../../config/supabase.js";
 import { isOpsKilled } from "./opsSettingsService.js";
+import { isFeatureOn } from "./opsFeatureService.js";
 import { getStaffById, getBusinessName } from "./opsService.js";
 import { dueLabel } from "./opsTaskService.js";
 import { reachStaff, reachOwner, firstName } from "./opsNotifyService.js";
@@ -99,19 +100,29 @@ async function sendLadderRung({
   const text = `${staff.name} hasn't finished *${task.title}* yet (due ${dueWhen}).\n\nYou may want to check with them.`;
   const paramsFor = (name) => [name, staff.name, task.title, dueWhen];
   if (isOwner) {
-    const r = await reachOwner(owner_user_id, {
-      text,
-      template: { name: "ops_task_escalation", params: paramsFor("there") },
-    });
+    // Phase 6: escalations to a manager / the owner are urgent (not held
+    // by quiet hours or the daily cap).
+    const r = await reachOwner(
+      owner_user_id,
+      {
+        text,
+        template: { name: "ops_task_escalation", params: paramsFor("there") },
+      },
+      { urgent: true },
+    );
     return r.ok ? { ok: true } : { error: r.error };
   }
-  const r = await reachStaff(recipient, {
-    text,
-    template: {
-      name: "ops_task_escalation",
-      params: paramsFor(firstName(recipient.name)),
+  const r = await reachStaff(
+    recipient,
+    {
+      text,
+      template: {
+        name: "ops_task_escalation",
+        params: paramsFor(firstName(recipient.name)),
+      },
     },
-  });
+    { urgent: true },
+  );
   return r.ok ? { ok: true } : { error: r.error };
 }
 
@@ -129,6 +140,16 @@ export async function runOverdueEscalationSweep({ now = new Date() } = {}) {
     )
     .eq("enabled", true);
   if (setErr) throw setErr;
+  // Phase 6: only businesses with "Overdue follow-ups" switched on.
+  const on = [];
+  for (const s of settings || []) {
+    try {
+      if (await isFeatureOn(s.owner_user_id, "escalation")) on.push(s);
+    } catch (err) {
+      console.error("[OpsEscalation] feature check failed:", err.message);
+    }
+  }
+  settings.splice(0, settings.length, ...on);
   if (!settings?.length) return { escalated: 0, failed: 0 };
 
   const ownerIds = settings.map((s) => s.owner_user_id);

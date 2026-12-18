@@ -8,6 +8,15 @@
 //                       tell whoever gave the task (or the owner)
 //   kind "morning" / "evening" / "summary" – daily messages, planned by
 //                       opsDigestService.planDigests() and sent here
+//   kind "held"       – (Phase 6) a message that could not go when it was
+//                       made (quiet hours / daily cap); payload holds it
+//
+// Phase 6: a row whose person is in quiet hours or over today's cap is not
+// sent: it goes back to "pending" with remind_at = when it may go (and does
+// not use up a retry). A morning list or evening check-in that would arrive
+// on another day is dropped instead; the next day's list replaces it.
+// Escalations, the owner summary and the weekly report go at once (urgent:
+// the owner asked for them, or chose that time).
 //
 // The scheduler (Render) calls POST /api/ops/cron/reminders every minute.
 // processDueReminders() claims a small batch with the claim_ops_reminders()
@@ -31,6 +40,7 @@ import {
 import {
   reachStaff,
   reachOwner,
+  reachNumber,
   firstName,
   OPS_PAYLOAD,
 } from "./opsNotifyService.js";
@@ -40,6 +50,7 @@ import {
   buildSummary,
   whenLabel,
   safeTz,
+  localNow,
 } from "./opsDigestService.js";
 
 export { whenLabel };
@@ -60,6 +71,7 @@ const TOO_LATE_MS = {
   evening: 2 * 60 * 60 * 1000,
   summary: 3 * 60 * 60 * 1000,
   weekly: 3 * 60 * 60 * 1000,
+  held: 12 * 60 * 60 * 1000,
 };
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -317,7 +329,17 @@ export async function cancelReminder(
 async function finish(row, outcome) {
   const now = new Date().toISOString();
   let patch;
-  if (outcome.sent) {
+  if (outcome.hold) {
+    // Waits for quiet hours / tomorrow's allowance. Not a failed attempt.
+    patch = {
+      status: "pending",
+      claimed_at: null,
+      remind_at: outcome.hold,
+      held_from: row.held_from || row.remind_at,
+      attempts: Math.max(0, (row.attempts || 1) - 1),
+      last_error: `held: ${outcome.reason || "limit"}`,
+    };
+  } else if (outcome.sent) {
     patch = {
       status: "sent",
       sent_at: now,
@@ -355,7 +377,7 @@ async function finish(row, outcome) {
     .eq("reminder_id", row.reminder_id)
     .eq("status", "claimed");
   if (error) console.error("[OpsReminders] could not record result:", error);
-  return patch.status;
+  return outcome.hold ? "held" : patch.status;
 }
 
 /** Gives back rows we claimed but had no time left to send. */
@@ -438,14 +460,18 @@ async function deliverReminder(row, business) {
         `\n\nReply *done* when it's finished.`
       : "");
 
-  const r = await reachStaff(staff, {
-    text,
-    template: {
-      name: "ops_reminder",
-      params: [firstName(staff.name), fromLabel, row.message],
-      payloads: [OPS_PAYLOAD.done(task?.task_id), OPS_PAYLOAD.SHOW_TASKS],
+  const r = await reachStaff(
+    staff,
+    {
+      text,
+      template: {
+        name: "ops_reminder",
+        params: [firstName(staff.name), fromLabel, row.message],
+        payloads: [OPS_PAYLOAD.done(task?.task_id), OPS_PAYLOAD.SHOW_TASKS],
+      },
     },
-  });
+    { queued: true },
+  );
   if (!r.ok) return asOutcome(r);
 
   // Follow-up: if the task is still not done later, tell whoever set it.
@@ -492,17 +518,39 @@ async function deliverEscalation(row) {
   if (row.created_by) {
     const setter = await getStaff(row.created_by);
     if (setter && setter.status === "active") {
-      const r = await reachStaff(setter, {
-        text,
-        template: template(firstName(setter.name)),
-      });
+      const r = await reachStaff(
+        setter,
+        { text, template: template(firstName(setter.name)) },
+        { urgent: true },
+      );
       return asOutcome(r);
     }
   }
-  const r = await reachOwner(row.owner_user_id, {
-    text,
-    template: template("there"),
-  });
+  const r = await reachOwner(
+    row.owner_user_id,
+    { text, template: template("there") },
+    { urgent: true },
+  );
+  return asOutcome(r);
+}
+
+/** Phase 6: a message that had to wait (quiet hours / daily cap). */
+async function deliverHeld(row) {
+  let payload = row.payload;
+  if (payload === undefined) {
+    const { data } = await supabase
+      .from("ops_reminders")
+      .select("payload")
+      .eq("reminder_id", row.reminder_id)
+      .maybeSingle();
+    payload = data?.payload;
+  }
+  if (!payload?.wa_id) return { cancel: "nothing to send" };
+  const r = await reachNumber(
+    payload.wa_id,
+    { text: payload.text || undefined, template: payload.template || undefined, image: payload.image || undefined },
+    { queued: true },
+  );
   return asOutcome(r);
 }
 
@@ -510,7 +558,9 @@ async function deliverEscalation(row) {
 const PERMANENT_RE =
   /not connected on WhatsApp|owner has no linked WhatsApp|no phone number|not an active team member/i;
 const asOutcome = (r) =>
-  r.ok
+  r.held
+    ? { hold: r.until, reason: r.reason }
+    : r.ok
     ? { sent: true, via: r.via, wamid: r.wamid }
     : PERMANENT_RE.test(r.error || "")
       ? { cancel: r.error }
@@ -531,6 +581,8 @@ async function deliver(row, cache) {
       return deliverReminder(row, business);
     case "escalation":
       return deliverEscalation(row);
+    case "held":
+      return deliverHeld(row);
     case "morning":
     case "evening": {
       const staff = await getStaff(row.staff_id);
@@ -547,7 +599,12 @@ async function deliver(row, cache) {
           ? await buildMorning(args)
           : await buildEvening(args);
       if (built.skip) return { cancel: built.skip };
-      const r = await reachStaff(staff, built);
+      const r = await reachStaff(staff, built, { queued: true });
+      // Held until another day: that day's own list replaces this one.
+      if (r.held && localNow(safeTz(settings.timezone), new Date(r.until)).day !==
+          localNow(safeTz(settings.timezone)).day) {
+        return { cancel: `held (${r.reason}) until another day; replaced by the next list` };
+      }
       return asOutcome(r);
     }
     case "summary": {
@@ -557,7 +614,8 @@ async function deliver(row, cache) {
         timezone: settings.timezone,
       });
       if (built.skip) return { cancel: built.skip };
-      const r = await reachOwner(row.owner_user_id, built);
+      // The owner chose this time: not held by quiet hours.
+      const r = await reachOwner(row.owner_user_id, built, { urgent: true });
       return asOutcome(r);
     }
     case "weekly": {
@@ -567,7 +625,8 @@ async function deliver(row, cache) {
         timezone: settings.timezone,
       });
       if (built.skip) return { cancel: built.skip };
-      const r = await reachOwner(row.owner_user_id, built);
+      // The owner chose this time: not held by quiet hours.
+      const r = await reachOwner(row.owner_user_id, built, { urgent: true });
       return asOutcome(r);
     }
     default:
@@ -597,6 +656,7 @@ export async function processDueReminders({
     cancelled: 0,
     retry: 0,
     failed: 0,
+    held: 0,
     released: 0,
   };
   const cache = makeCache();
@@ -621,6 +681,7 @@ export async function processDueReminders({
     }
     const status = await finish(row, outcome);
     if (status === "sent") result.sent++;
+    else if (status === "held") result.held++;
     else if (status === "cancelled") result.cancelled++;
     else if (status === "failed") result.failed++;
     else result.retry++;

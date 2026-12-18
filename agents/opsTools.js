@@ -14,6 +14,12 @@
 //   Reminders (Phase 3): staff set / see / cancel reminders for THEMSELVES;
 //   managers and owners for anyone on the team, and can ask to be told if a
 //   task is still not done some time after the reminder (follow-up).
+//
+//   Phase 6: what a business can use is decided in ONE place, getToolsFor(),
+//   from the person's role AND the business's feature switches
+//   (config/opsFeatures.js). A tool whose feature is OFF does not exist for
+//   that business: it is not offered, and the executor refuses it.
+//   Permissions (Phase 5) will plug into the same function.
 
 import {
   OpsInputError,
@@ -60,6 +66,13 @@ import {
   resolveChecklist,
   startChecklistRun,
 } from "../services/ops/opsChecklistService.js";
+import { getFeatureMap } from "../services/ops/opsFeatureService.js";
+import { TOOL_FEATURE } from "../config/opsFeatures.js";
+import {
+  updateSettingByChat,
+  currentSettings,
+  SETTINGS,
+} from "../services/ops/opsSettingChangeService.js";
 
 const TASK_REF = {
   type: "string",
@@ -240,6 +253,50 @@ const DEFS = {
         },
       },
       required: [],
+    },
+  },
+  ops_get_settings: {
+    name: "ops_get_settings",
+    description:
+      "The team assistant's current settings: quiet hours, daily message limit per person, times of the morning list / evening check-in / daily summary / weekly report, and which features are on. Read-only.",
+    input_schema: { type: "object", properties: {}, required: [] },
+  },
+  ops_update_setting: {
+    name: "ops_update_setting",
+    description:
+      "Change ONE team assistant setting (e.g. 'raat 9 ke baad staff ko message mat bhejo' = quiet_hours 21:00-08:00). " +
+      "First call it WITHOUT confirmed: nothing is saved; tell the person the change in one line (use `say`) and ask them to reply yes. " +
+      "Only after they say yes in their NEXT message, call it again with the same values and confirmed = true. Never set confirmed on the first call.",
+    input_schema: {
+      type: "object",
+      properties: {
+        setting: {
+          type: "string",
+          enum: SETTINGS,
+          description:
+            "quiet_hours: no automatic messages in this time (value '21:00-08:00', 'off', or 'default' for one person). " +
+            "daily_limit: most automatic messages per person per day (value a number, or 'default' for one person). " +
+            "morning_time / evening_time / summary_time / weekly_report_time: value 'HH:MM' 24-hour. " +
+            "morning_message / evening_message / daily_summary / weekly_report_message: value 'on' or 'off'. " +
+            "weekly_report_day: value a day name. feature: value 'on' or 'off' and `feature` = the feature key.",
+        },
+        value: { type: "string", description: "The new value, as described for the setting." },
+        person: {
+          type: "string",
+          description:
+            "Only for quiet_hours or daily_limit of ONE team member: their name. Leave empty for the whole team.",
+        },
+        feature: {
+          type: "string",
+          enum: ["recurring", "checklists", "escalation", "photo_proof", "weekly_report"],
+          description: "Only for setting = feature.",
+        },
+        confirmed: {
+          type: "boolean",
+          description: "true only when the person said yes to this exact change in their latest message.",
+        },
+      },
+      required: ["setting", "value"],
     },
   },
   ops_weekly_report: {
@@ -471,6 +528,9 @@ const MANAGE_TOOLS = [
   "ops_weekly_report",
 ];
 
+// Phase 6: settings by chat (owner and managers; always confirmed first).
+const SETTING_TOOLS = ["ops_get_settings", "ops_update_setting"];
+
 const BY_ROLE = {
   staff: [
     "ops_my_tasks",
@@ -490,6 +550,7 @@ const BY_ROLE = {
     ...REMINDER_TOOLS,
     ...RECURRING_TOOLS,
     ...CHECKLIST_TOOLS,
+    ...SETTING_TOOLS,
   ],
   owner: [
     "ops_update_task",
@@ -501,15 +562,39 @@ const BY_ROLE = {
     ...REMINDER_TOOLS,
     ...RECURRING_TOOLS,
     ...CHECKLIST_TOOLS,
+    ...SETTING_TOOLS,
   ],
 };
 
+/** Every tool a role could ever have (before the business's switches). */
 export function opsToolNamesFor(role) {
   return BY_ROLE[role] || [];
 }
 
-export function opsToolsFor(role) {
-  return opsToolNamesFor(role).map((n) => DEFS[n]);
+/**
+ * THE one place that decides what this person may use in this business.
+ * Asked by the AI prompt, the executor, fast replies and the dashboard.
+ *   role        : "owner" | "manager" | "staff"
+ *   permissions : (Phase 5, not used yet) the person's extra permissions
+ * Returns { names: Set, tools: [definitions], features: Map }.
+ */
+export async function getToolsFor(owner_user_id, role, permissions = null) { // eslint-disable-line no-unused-vars
+  const features = await getFeatureMap(owner_user_id);
+  if (!features.get("tasks")) return { names: new Set(), tools: [], features };
+  const names = opsToolNamesFor(role).filter((n) => {
+    const f = TOOL_FEATURE.get(n);
+    return !f || features.get(f);
+  });
+  const tools = names.map((n) => {
+    const def = DEFS[n];
+    if (n !== "ops_assign_task") return def;
+    // Inputs of a switched-off feature are taken out of the task tool.
+    const props = { ...def.input_schema.properties };
+    if (!features.get("photo_proof")) delete props.photo_required;
+    if (!features.get("checklists")) delete props.checklist;
+    return { ...def, input_schema: { ...def.input_schema, properties: props } };
+  });
+  return { names: new Set(names), tools, features };
 }
 
 const isPrivileged = (role) => role === "manager" || role === "owner";
@@ -563,6 +648,21 @@ export async function executeOpsTool(name, input = {}, ctx) {
   const { owner_user_id, actor } = ctx;
   if (!opsToolNamesFor(actor.role).includes(name)) {
     return { error: "That action isn't available to you." };
+  }
+  let features;
+  try {
+    const allowed = await getToolsFor(owner_user_id, actor.role);
+    if (!allowed.names.has(name)) {
+      return { error: "That feature is switched off for this business." };
+    }
+    features = allowed.features;
+  } catch (err) {
+    console.error("[OpsTools] feature check failed:", err);
+    return { error: "Something went wrong. Please try again." };
+  }
+  if (name === "ops_assign_task") {
+    if (!features.get("photo_proof")) input = { ...input, photo_required: false };
+    if (!features.get("checklists")) input = { ...input, checklist: undefined };
   }
   try {
     switch (name) {
@@ -1073,6 +1173,25 @@ export async function executeOpsTool(name, input = {}, ctx) {
       case "ops_cancel_reminder": {
         return await cancelReminder(owner_user_id, input.reminder, {
           onlyFor: actor.role === "staff" ? actor.staff_id : null,
+        });
+      }
+
+      case "ops_get_settings":
+        return await currentSettings(owner_user_id);
+
+      case "ops_update_setting": {
+        let person = null;
+        if (input.person) {
+          const p = pickStaff(await listActiveStaff(owner_user_id), input.person);
+          if (p.error) return p;
+          person = p.staff;
+        }
+        return await updateSettingByChat(ctx, {
+          setting: input.setting,
+          value: input.value,
+          feature: input.feature,
+          person,
+          confirmed: input.confirmed === true,
         });
       }
 

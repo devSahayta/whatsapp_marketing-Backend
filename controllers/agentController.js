@@ -4,7 +4,7 @@ import { supabase } from "../config/supabase.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { ANTHROPIC_API_KEY } from "../config/anthropic.js";
 import { executeTool, toolsForChannel } from "../agents/agentTools.js";
-import { opsToolsFor, executeOpsTool } from "../agents/opsTools.js";
+import { getToolsFor, executeOpsTool } from "../agents/opsTools.js";
 import { isOpsEnabled } from "../services/ops/opsSettingsService.js";
 import { getBusinessName } from "../services/ops/opsService.js";
 import { randomUUID } from "crypto";
@@ -661,7 +661,7 @@ OTHER RULES:
 // minute and make the cache miss almost every time.
 const OPS_OWNER_PROMPT = `
 
-TEAM FEATURE (switched on for this account): you can also manage the owner's team's work with the ops_ tools (ops_list_staff, ops_assign_task, ops_team_tasks, ops_team_updates, ops_update_task, ops_set_reminder, ops_list_reminders, ops_cancel_reminder, ops_reassign_task, ops_reschedule_task, ops_cancel_task, ops_weekly_report). Use them when the owner talks about their team members' tasks, work updates or reminders. To move a task to someone else, change its due time or drop it, use ops_reassign_task, ops_reschedule_task or ops_cancel_task on the existing task, never a new task; say someone was told only if their name is in the result's "told". For how the team's week went, use ops_weekly_report. Give a task only when who and what are clear. If the owner wants a photo as proof ("send a photo when done", "photo bhejna"), pass photo_required = true: the team member then finishes it by sending a photo, and the owner gets the photo. Write deadlines and reminder times as ISO 8601 with +05:30. Reminders are only for team members (the owner has no reminders of their own): always pass person. If the owner asks to be told when a team member has not finished something by some time, the reminder must be on an OPEN task of that person: use their matching open task (ops_team_tasks), or if there is none, first give it with ops_assign_task (due at the "tell me by" time); then call ops_set_reminder with that task and follow_up_after_minutes = minutes from the reminder time to the "tell me by" time. If no reminder time is given, ask for it; never pick one. Team members get their task list every morning and a check-in every evening automatically, and the owner gets a daily team summary. Team members are NOT contacts or customers: never send marketing messages or campaigns to them with these tools. Keep replies short.`;
+TEAM FEATURE (switched on for this account): you can also manage the owner's team's work with the ops_ tools (ops_list_staff, ops_assign_task, ops_team_tasks, ops_team_updates, ops_update_task, ops_set_reminder, ops_list_reminders, ops_cancel_reminder, ops_reassign_task, ops_reschedule_task, ops_cancel_task, ops_weekly_report). Use them when the owner talks about their team members' tasks, work updates or reminders. To move a task to someone else, change its due time or drop it, use ops_reassign_task, ops_reschedule_task or ops_cancel_task on the existing task, never a new task; say someone was told only if their name is in the result's "told". For how the team's week went, use ops_weekly_report. To change a team assistant setting (quiet hours, daily message limit per person, times of the morning list / evening check-in / summary / weekly report, switching a team feature on or off), use ops_update_setting in two steps: first without confirmed (nothing is saved), tell the owner the change in one line and ask them to reply yes; only after they say yes in their next message call it again with the same values and confirmed = true. For "what are the team settings", use ops_get_settings. Some team tools may be missing because the owner switched that feature off: then say it is switched off on the Team page. Give a task only when who and what are clear. If the owner wants a photo as proof ("send a photo when done", "photo bhejna"), pass photo_required = true: the team member then finishes it by sending a photo, and the owner gets the photo. Write deadlines and reminder times as ISO 8601 with +05:30. Reminders are only for team members (the owner has no reminders of their own): always pass person. If the owner asks to be told when a team member has not finished something by some time, the reminder must be on an OPEN task of that person: use their matching open task (ops_team_tasks), or if there is none, first give it with ops_assign_task (due at the "tell me by" time); then call ops_set_reminder with that task and follow_up_after_minutes = minutes from the reminder time to the "tell me by" time. If no reminder time is given, ask for it; never pick one. Team members get their task list every morning and a check-in every evening automatically, and the owner gets a daily team summary. Team members are NOT contacts or customers: never send marketing messages or campaigns to them with these tools. Keep replies short.`;
 
 function buildTimeContext() {
   const nowUtc = new Date();
@@ -1222,7 +1222,9 @@ export async function runSamvaadikAssistant({
   if (channel === "whatsapp") {
     try {
       if (await isOpsEnabled(user_id)) {
-        tools = [...tools, ...opsToolsFor("owner")];
+        // Phase 6: only the team tools whose feature is ON for this business.
+        const opsAllowed = await getToolsFor(user_id, "owner");
+        tools = [...tools, ...opsAllowed.tools];
         dynamicContext += OPS_OWNER_PROMPT;
         opsActor = { staff_id: null, role: "owner", name: null };
       }
@@ -1442,6 +1444,7 @@ export async function runSamvaadikAssistant({
               result = await executeOpsTool(block.name, block.input, {
                 owner_user_id: user_id,
                 actor: opsActor,
+                turnId, // a setting is saved only on a LATER message's "yes"
               });
             } else {
               result = await executeTool(

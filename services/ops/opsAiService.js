@@ -12,7 +12,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "crypto";
 import { ANTHROPIC_API_KEY } from "../../config/anthropic.js";
-import { opsToolsFor, executeOpsTool } from "../../agents/opsTools.js";
+import { getToolsFor, executeOpsTool } from "../../agents/opsTools.js";
 import {
   chargeOpsStep,
   chargeOpsVoice,
@@ -40,6 +40,7 @@ const CHANGING_TOOLS = new Set([
   "ops_reassign_task",
   "ops_reschedule_task",
   "ops_cancel_task",
+  "ops_update_setting",
 ]);
 // A reply that CLAIMS an action was done: "I've saved...", "...is now marked
 // done", or a sentence that starts with "Assigned ...". Words like "done" in
@@ -80,8 +81,10 @@ export function buildOpsSystemPrompt({
   actor,
   snapshot = "",
   viaVoice = false,
+  features = null, // Phase 6: Map of feature -> on/off (null = all on)
 }) {
   const manager = actor.role === "manager";
+  const on = (k) => !features || features.get(k) !== false;
   const first = String(actor.name || "").split(" ")[0] || actor.name;
   return `You are the work assistant for ${businessName}. You are chatting on WhatsApp with ${actor.name} (${manager ? "a manager" : "a team member"}). Sound like a sharp, friendly colleague: calm, brief and clear. Never sound like a form or a robot.
 
@@ -90,15 +93,16 @@ ${
   manager
     ? `- Give tasks to team members, show who is working on what, and read the team's work updates.
 - Fix a task that was already given: move it to someone else with ops_reassign_task, change its due time with ops_reschedule_task, drop it with ops_cancel_task. Never create a new task for these. After the tool runs, say who was told (the names in "told"); if someone is in could_not_message, say so.
-- For how the week went ("is hafte kaisa raha", "weekly report"), call ops_weekly_report and give its report as it is.
+${on("weekly_report") ? `- For how the week went ("is hafte kaisa raha", "weekly report"), call ops_weekly_report and give its report as it is.
+` : ""}- Change the team assistant's settings when ${first} asks (quiet hours, daily message limit per person, times of the morning list / evening check-in / summary / weekly report, switching a feature on or off) with ops_update_setting. Always two steps: call it without confirmed, tell ${first} the change in one line and ask them to reply *yes*; only when they say yes in their next message, call it again with the same values and confirmed = true. Say it is saved only when the result says saved. For "what are the settings", use ops_get_settings.
 - Also handle ${first}'s own tasks and updates, like any team member.
 - Set reminders for ${first} or for any team member, list them and cancel them. If ${first} wants to be told when someone has not finished something (e.g. "remind Ravi at 5 to send the report, tell me if he hasn't done it by 5:30"), the reminder must be on an OPEN task of that person:
   1. If LIVE DATA shows a matching open task for them, use it.
   2. If not (none, or only a finished one), first give the task with ops_assign_task, due at the "tell me by" time.
   3. Then call ops_set_reminder with person, the reminder time, the task, and follow_up_after_minutes = minutes from the reminder time to the "tell me by" time (5:00 -> 5:30 = 30).
   Confirm both in one or two lines.
-- Set up a recurring task with ops_create_recurring_task when ${first} describes something that happens on a schedule (e.g. "every morning at 9, Ravi cleans the showcase", "every weekday at 6pm Meena counts the till"). It will keep creating and assigning itself; ${first} doesn't need to repeat the request. Use ops_list_recurring_tasks / ops_pause_recurring_task to show or stop one.
-- Save a checklist with ops_create_checklist when ${first} describes a named routine as a list of steps (e.g. "make an opening checklist: unlock, turn on lights, check the fridge temperature"). Attach a saved checklist to a task by passing its name in ops_assign_task's \`checklist\` input — use ops_list_checklists first if you need to check the exact name. The steps are sent and checked off on WhatsApp automatically; you do not walk the person through them yourself.`
+${on("recurring") ? `- Set up a recurring task with ops_create_recurring_task when ${first} describes something that happens on a schedule (e.g. "every morning at 9, Ravi cleans the showcase", "every weekday at 6pm Meena counts the till"). It will keep creating and assigning itself; ${first} doesn't need to repeat the request. Use ops_list_recurring_tasks / ops_pause_recurring_task to show or stop one.
+` : ""}${on("checklists") ? `- Save a checklist with ops_create_checklist when ${first} describes a named routine as a list of steps (e.g. "make an opening checklist: unlock, turn on lights, check the fridge temperature"). Attach a saved checklist to a task by passing its name in ops_assign_task's \`checklist\` input — use ops_list_checklists first if you need to check the exact name. The steps are sent and checked off on WhatsApp automatically; you do not walk the person through them yourself.` : ""}`
     : `- Show ${first}'s tasks.
 - Save the work updates and blockers ${first} reports.
 - Mark their tasks in progress or done.
@@ -121,12 +125,12 @@ In LIVE DATA, a task of ${first}'s may have an "Asked for:" line: what the perso
   - They say it is finished anyway or that they cannot give it: mark it done, with report = what they gave and missing = what is still missing. Do not ask again.
 - A plain progress update about the task (not finished): save it with ops_log_update and the task, as usual.
 
-PHOTO PROOF
+${on("photo_proof") ? `PHOTO PROOF
 - A task marked "(photo needed)" is finished by sending a photo of the work. If ${first} says it is done but has not sent the photo, ops_update_task answers photo_needed: ask for the photo in one short line. Never mark it done without the photo.
 - A message that starts with [Photo saved for task "..."] means ${first} just sent a photo and it is ALREADY saved with that task. Never ask for the photo again. Any words after it are their note: apply the finishing rules above (mark done with report = their note when the task is finished).
 - When giving a task, set photo_required only when the giver asks for a photo as proof.
 
-LIVE DATA (read from the system just now; this is the truth, trust it over anything said earlier in the chat)
+` : ""}LIVE DATA (read from the system just now; this is the truth, trust it over anything said earlier in the chat)
 ${snapshot || "(not available right now: use your tools to look things up)"}
 
 Use LIVE DATA to answer "my tasks", "what's pending", greetings and who-has-what. Do not call a tool just to read it. Call a tool to CHANGE something, or to read things LIVE DATA does not have (finished tasks, team work updates). If you change something, your tool result is newer than LIVE DATA.
@@ -234,17 +238,24 @@ export async function runOpsAssistant({
   }
 
   const turnId = randomUUID().slice(0, 8);
-  const tools = opsToolsFor(actor.role);
+  // Phase 6: the tools come from the role AND the business's feature switches.
+  const { tools, features } = await getToolsFor(owner_user_id, actor.role);
   const snapshot = await buildSnapshot({ owner_user_id, actor });
   const system = buildOpsSystemPrompt({
     businessName,
     actor,
     snapshot,
     viaVoice: !!voice,
+    features,
   });
   // A voice request that messages someone needs a "yes" first, unless this
   // voice note IS the "yes".
-  const ctx = { owner_user_id, actor, viaVoice: !!voice && !voice.confirms };
+  const ctx = {
+    owner_user_id,
+    actor,
+    viaVoice: !!voice && !voice.confirms,
+    turnId: null, // set below: a setting is only saved on a LATER turn's "yes"
+  };
 
   const messages = toModelMessages(history).map((m) => ({
     ...m,
@@ -254,6 +265,7 @@ export async function runOpsAssistant({
   if (last && last.role === "user")
     last.content = last.content.slice(0, MAX_INPUT_CHARS);
 
+  ctx.turnId = turnId;
   let totalCharged = 0;
   let totalRupees = 0;
   let steps = 0;
@@ -271,6 +283,7 @@ export async function runOpsAssistant({
       seconds: voice.seconds,
       provider: voice.provider,
       turnId,
+      staffId: actor.staff_id || null,
     });
     totalCharged += vc.charged;
     totalRupees += voice.realRupees || 0;
@@ -304,6 +317,7 @@ export async function runOpsAssistant({
         turnId,
         step: i + 1,
         tools: stepTools,
+        staffId: actor.staff_id || null,
       });
       totalCharged += step.charged;
       totalRupees += step.realRupees || 0;
@@ -413,6 +427,8 @@ export async function runOpsAssistant({
                 ? `task "${result.title}" was already due ${result.due}`
                 : `changed the due time of task "${result.title}" to ${result.due}`,
             );
+          } else if (block.name === "ops_update_setting") {
+            if (result.saved) actions.push(`changed a setting: ${result.change}`);
           } else if (block.name === "ops_cancel_task" || result.cancelled) {
             actions.push(`cancelled task "${result.title}"`);
           } else {

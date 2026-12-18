@@ -11,7 +11,10 @@
 //                                   (Phase 2, added 11 Dec 2026) materialize
 //                                   due recurring tasks and sweep for overdue
 //                                   escalations, AND delete photo proof older
-//                                   than 30 days. These piggyback on this
+//                                   than 30 days, AND (Phase 6) once a night
+//                                   at 02:00 IST refresh the Meta message
+//                                   prices from the assistant account's
+//                                   pricing analytics. These piggyback on this
 //                                   same 5-minute tick on purpose, so the
 //                                   scheduler repo needs NO changes — it
 //                                   already calls this endpoint and ignores
@@ -22,6 +25,10 @@ import { planDigests } from "../services/ops/opsDigestService.js";
 import { materializeDueRecurringTasks } from "../services/ops/opsRecurringTaskService.js";
 import { runOverdueEscalationSweep } from "../services/ops/opsEscalationService.js";
 import { cleanupExpiredPhotos } from "../services/ops/opsPhotoStore.js";
+import {
+  maybeRefreshMetaRates,
+  refreshMetaRates,
+} from "../services/ops/opsMetaFeeService.js";
 
 function authorized(req) {
   const secret = process.env.CRON_SECRET;
@@ -73,15 +80,41 @@ export async function runOpsDigests(req, res) {
       console.error("[OpsCron] photo cleanup failed:", err.message);
     }
 
+    // Phase 6: Meta's prices, once a night (02:00-02:10 IST window).
+    let metaRates = null;
+    try {
+      metaRates = await maybeRefreshMetaRates();
+    } catch (err) {
+      console.error("[OpsCron] Meta rate refresh failed:", err.message);
+    }
+
     res.json({
       success: true,
       ...result,
       recurring,
       escalations,
+      meta_rates: metaRates?.saved ?? undefined,
       photos_expired: photos?.expired || 0,
     });
   } catch (err) {
     console.error("[OpsCron] digests failed:", err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+}
+
+/**
+ * POST /api/ops/cron/meta-rates – refresh Meta message prices now (same
+ * secret). For testing, or to run it by hand after Meta changes prices.
+ */
+export async function runOpsMetaRates(req, res) {
+  if (!authorized(req))
+    return res.status(401).json({ message: "Unauthorized" });
+  try {
+    const days = Math.min(Math.max(Number(req.body?.days) || 3, 1), 30);
+    const result = await refreshMetaRates({ days });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error("[OpsCron] Meta rate refresh failed:", err);
     res.status(500).json({ success: false, message: err.message });
   }
 }

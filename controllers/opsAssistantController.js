@@ -41,6 +41,7 @@ import {
   handleOpsButton,
 } from "../services/ops/opsButtonService.js";
 import { isOpsEnabled } from "../services/ops/opsSettingsService.js";
+import { isFeatureOn } from "../services/ops/opsFeatureService.js";
 import {
   getStaffById,
   getBusinessName,
@@ -305,6 +306,14 @@ export async function handleTeamMemberMessage(link, from, message) {
     return;
   }
   if (image) {
+    // Phase 6: the owner can switch photo proof off for the business.
+    if (!(await isFeatureOn(link.user_id, "photo_proof"))) {
+      await sendAssistantWhatsAppText(
+        from,
+        "Photos are not used for tasks here. Please send your update as a message.",
+      );
+      return;
+    }
     await handlePhoto(link, from, message, staff, business);
     return;
   }
@@ -362,7 +371,8 @@ async function converse({
   // normal fast-reply/AI path, and only when there's an active run at all,
   // so it never changes behaviour for anyone not using a checklist. Not for
   // voice notes, same as the fast replies below.
-  const checklistReply = voice || skipFast
+  const checklistReply = voice || skipFast ||
+    !(await isFeatureOn(link.user_id, "checklists"))
     ? null
     : await checklistStepReply({ owner_user_id: link.user_id, staff, text });
   if (checklistReply) {
