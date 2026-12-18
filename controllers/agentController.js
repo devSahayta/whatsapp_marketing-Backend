@@ -6,7 +6,7 @@ import { ANTHROPIC_API_KEY } from "../config/anthropic.js";
 import { executeTool, toolsForChannel } from "../agents/agentTools.js";
 import { getToolsFor, executeOpsTool } from "../agents/opsTools.js";
 import { isOpsEnabled } from "../services/ops/opsSettingsService.js";
-import { getBusinessName } from "../services/ops/opsService.js";
+import { getBusinessName, getStaffById } from "../services/ops/opsService.js";
 import { randomUUID } from "crypto";
 import { createGroupFromContacts } from "../services/groupImportService.js";
 import { dashboardLinkForResult } from "../utils/dashboardLinks.js";
@@ -1222,11 +1222,30 @@ export async function runSamvaadikAssistant({
   if (channel === "whatsapp") {
     try {
       if (await isOpsEnabled(user_id)) {
+        // The owner may also be a manager on their own team, on this number.
+        let self = null;
+        if (channelContext?.staff_id) {
+          const row = await getStaffById(channelContext.staff_id);
+          if (row?.status === "active" && row.owner_user_id === user_id)
+            self = row;
+        }
         // Phase 6: only the team tools whose feature is ON for this business.
-        const opsAllowed = await getToolsFor(user_id, "owner");
+        const opsAllowed = await getToolsFor(user_id, "owner", { self: !!self });
         tools = [...tools, ...opsAllowed.tools];
         dynamicContext += OPS_OWNER_PROMPT;
-        opsActor = { staff_id: null, role: "owner", name: null };
+        if (self) {
+          dynamicContext +=
+            `\n\nTHE OWNER IS ALSO ON THE TEAM as ${self.name} (manager), on this same number. ` +
+            `"me", "my tasks", "I finished ..." are about ${self.name}: use ops_my_tasks for their own tasks, ` +
+            `ops_update_task to mark their task done, ops_log_update for their work updates, and ` +
+            `"${self.name}" as the person when they give a task or a reminder to themselves. ` +
+            `They CAN have reminders of their own.`;
+        }
+        opsActor = {
+          staff_id: self?.staff_id || null,
+          role: "owner",
+          name: self?.name || null,
+        };
       }
     } catch (err) {
       console.error("[SamvaadikAI] team feature check failed:", err);

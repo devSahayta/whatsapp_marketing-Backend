@@ -52,7 +52,10 @@ import {
   rescheduleTask,
   cancelTask,
 } from "../services/ops/opsTaskChangeService.js";
-import { weeklyData, weeklyText } from "../services/ops/opsWeeklyReportService.js";
+import {
+  weeklyData,
+  weeklyText,
+} from "../services/ops/opsWeeklyReportService.js";
 import * as taskService from "../services/ops/opsTaskService.js";
 import {
   createRecurringTask,
@@ -566,22 +569,31 @@ const BY_ROLE = {
   ],
 };
 
+// An owner who is also on their own team has tasks and updates of their own.
+const OWNER_SELF_TOOLS = ["ops_my_tasks", "ops_log_update"];
+
 /** Every tool a role could ever have (before the business's switches). */
-export function opsToolNamesFor(role) {
-  return BY_ROLE[role] || [];
+export function opsToolNamesFor(role, { self = false } = {}) {
+  const names = BY_ROLE[role] || [];
+  return role === "owner" && self ? [...OWNER_SELF_TOOLS, ...names] : names;
+}
+
+export function opsToolsFor(role, opts) {
+  return opsToolNamesFor(role, opts).map((n) => DEFS[n]);
 }
 
 /**
  * THE one place that decides what this person may use in this business.
  * Asked by the AI prompt, the executor, fast replies and the dashboard.
  *   role        : "owner" | "manager" | "staff"
+ *   opts.self   : the owner is also on their own team (own tasks/updates)
  *   permissions : (Phase 5, not used yet) the person's extra permissions
  * Returns { names: Set, tools: [definitions], features: Map }.
  */
-export async function getToolsFor(owner_user_id, role, permissions = null) { // eslint-disable-line no-unused-vars
+export async function getToolsFor(owner_user_id, role, { self = false, permissions = null } = {}) { // eslint-disable-line no-unused-vars
   const features = await getFeatureMap(owner_user_id);
   if (!features.get("tasks")) return { names: new Set(), tools: [], features };
-  const names = opsToolNamesFor(role).filter((n) => {
+  const names = opsToolNamesFor(role, { self }).filter((n) => {
     const f = TOOL_FEATURE.get(n);
     return !f || features.get(f);
   });
@@ -646,12 +658,14 @@ function pickStaff(list, query) {
  */
 export async function executeOpsTool(name, input = {}, ctx) {
   const { owner_user_id, actor } = ctx;
-  if (!opsToolNamesFor(actor.role).includes(name)) {
+  if (!opsToolNamesFor(actor.role, { self: !!actor.staff_id }).includes(name)) {
     return { error: "That action isn't available to you." };
   }
   let features;
   try {
-    const allowed = await getToolsFor(owner_user_id, actor.role);
+    const allowed = await getToolsFor(owner_user_id, actor.role, {
+      self: actor.role === "owner" && !!actor.staff_id,
+    });
     if (!allowed.names.has(name)) {
       return { error: "That feature is switched off for this business." };
     }
@@ -742,7 +756,12 @@ export async function executeOpsTool(name, input = {}, ctx) {
         );
         let creator_notified;
         let report_saved;
-        if (status === "done" && actor.role !== "owner") {
+        // (An owner counts as the doer when it is their own task.)
+        if (
+          status === "done" &&
+          (actor.role !== "owner" ||
+            (actor.staff_id && raw.assigned_to === actor.staff_id))
+        ) {
           const report = cleanReport(input.report, 600);
           const missing = cleanReport(input.missing, 200);
           // Keep what they delivered with the task (shows in reports/summaries).
@@ -761,7 +780,10 @@ export async function executeOpsTool(name, input = {}, ctx) {
           }
           // Whoever gave the task gets the actual answer, not just "finished".
           // Nobody is messaged about a task they gave themselves.
-          if (raw.created_by !== actor.staff_id) {
+          if (
+            raw.created_by !== actor.staff_id &&
+            !(actor.role === "owner" && !raw.created_by)
+          ) {
             const n = await notifyTaskCreator(
               owner_user_id,
               raw,

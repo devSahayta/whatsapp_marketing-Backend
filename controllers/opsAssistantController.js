@@ -15,10 +15,17 @@ import {
   getSessionMessages,
   saveSessionMessages,
   clearSession,
+  getPendingAction,
+  getMediaAttachment,
 } from "../services/samvaadikWaService.js";
 import { runOpsAssistant } from "../services/ops/opsAiService.js";
 import { alertOwnerTeamPaused } from "../services/ops/opsPausedService.js";
-import { fastReplyForTeam } from "../services/ops/opsFastReplyService.js";
+import {
+  fastReplyForTeam,
+  matchFastCommand,
+  normalizeCommand,
+} from "../services/ops/opsFastReplyService.js";
+import { listTasks } from "../services/ops/opsTaskService.js";
 import {
   imageOf,
   handleTeamPhoto,
@@ -155,6 +162,8 @@ export function teamInviteProblem(error) {
       OPS_OFF:
         "The team feature isn't switched on for this business right now.",
       STAFF_NOT_FOUND: "This invite is no longer valid.",
+      OWNER_NEEDS_MANAGER:
+        "This is the owner's number, so it can only join the team as a manager. Change the role to Manager on the Team page first.",
       WRONG_NUMBER:
         "This invite was made for a different phone number. Please open it from the number your manager added.",
       ALREADY_LINKED:
@@ -322,7 +331,15 @@ export async function handleTeamMemberMessage(link, from, message) {
   if (text) {
     const picked = await resolvePendingPhoto({ link, staff, text });
     if (picked) {
-      await finishPhotoTurn({ link, from, staff, business, result: picked, userLine: text, wamid: message.id });
+      await finishPhotoTurn({
+        link,
+        from,
+        staff,
+        business,
+        result: picked,
+        userLine: text,
+        wamid: message.id,
+      });
       return;
     }
   }
@@ -344,6 +361,64 @@ export async function handleTeamMemberMessage(link, from, message) {
     text,
     wamid: message.id,
   });
+}
+
+/**
+ * For a number that is owner AND manager. Decides whether this message is
+ * something only the team side can answer (voice note, proof photo, their own
+ * task list, "done 2", a checklist step, a task button). If so it is handled
+ * here and true is returned. Everything else returns false and goes to the
+ * owner's assistant, which has the campaign tools and the team tools.
+ */
+export async function handleOwnerAsMember(link, from, message) {
+  if (link.role !== "owner" || !link.staff_id) return false;
+  if (!(await isOpsEnabled(link.user_id))) return false;
+  const staff = await getStaffById(link.staff_id);
+  if (!staff || staff.status !== "active") return false;
+
+  const asTeam = async () => {
+    await handleTeamMemberMessage(link, from, message);
+    return true;
+  };
+
+  if (message.type === "audio") return asTeam();
+
+  const payload = opsPayloadOf(message);
+  if (payload) return payload.startsWith("OPS:SUMMARY") ? false : asTeam();
+
+  // Something on the marketing side is waiting for an answer: leave it alone.
+  if (await getPendingAction(link.link_id)) return false;
+
+  if (imageOf(message)) {
+    // A photo is proof only if one of their open tasks asks for a photo;
+    // otherwise it is a template image, as before.
+    const open = await listTasks(link.user_id, {
+      assignedTo: staff.staff_id,
+      limit: 50,
+    });
+    return open.some((t) => t.photo_needed) ? asTeam() : false;
+  }
+
+  if (message.type !== "text") return false;
+  const text = message.text?.body?.trim() || "";
+  if (!text) return false;
+
+  const waiting = await getMediaAttachment(link.link_id);
+  if (waiting?.kind === "ops_photo" && /^\D{0,8}\d{1,2}\D{0,12}$/.test(text))
+    return asTeam();
+
+  const cmd = matchFastCommand(text);
+  if (cmd?.kind === "done") return asTeam();
+  if (
+    cmd?.kind === "my_tasks" &&
+    /^(show )?(my|mere|mera|meri)\b|^aaj ka kaam$/.test(normalizeCommand(text))
+  )
+    return asTeam();
+
+  if (CHECKLIST_DONE_RE.test(text) || CHECKLIST_SKIP_RE.test(text)) {
+    if (await activeRunForStaff(link.user_id, staff.staff_id)) return asTeam();
+  }
+  return false;
 }
 
 /**
@@ -371,10 +446,10 @@ async function converse({
   // normal fast-reply/AI path, and only when there's an active run at all,
   // so it never changes behaviour for anyone not using a checklist. Not for
   // voice notes, same as the fast replies below.
-  const checklistReply = voice || skipFast ||
-    !(await isFeatureOn(link.user_id, "checklists"))
-    ? null
-    : await checklistStepReply({ owner_user_id: link.user_id, staff, text });
+  const checklistReply =
+    voice || skipFast || !(await isFeatureOn(link.user_id, "checklists"))
+      ? null
+      : await checklistStepReply({ owner_user_id: link.user_id, staff, text });
   if (checklistReply) {
     console.log(
       `[OpsChecklist] staff=${staff.staff_id} step reply answered without AI`,
@@ -393,15 +468,16 @@ async function converse({
   // the database without the AI: instant, and no credits. Not for voice
   // notes: those go through the AI, which shows "Heard: ..." first, asks for
   // a "yes" when needed, and charges the speech-to-text.
-  const fast = voice || skipFast
-    ? null
-    : await fastReplyForTeam({
-        owner_user_id: link.user_id,
-        staff,
-        role: staff.role === "manager" ? "manager" : "staff",
-        history,
-        text,
-      });
+  const fast =
+    voice || skipFast
+      ? null
+      : await fastReplyForTeam({
+          owner_user_id: link.user_id,
+          staff,
+          role: staff.role === "manager" ? "manager" : "staff",
+          history,
+          text,
+        });
   if (fast) {
     console.log(
       `[OpsFast] staff=${staff.staff_id} "${text.slice(0, 30)}" answered without AI`,
@@ -480,7 +556,9 @@ async function handlePhoto(link, from, message, staff, business) {
     result = await handleTeamPhoto({ link, staff, message });
   } catch (err) {
     console.error("[OpsPhoto] photo failed:", err);
-    result = { reply: "Sorry, I couldn't save that photo. Please send it again." };
+    result = {
+      reply: "Sorry, I couldn't save that photo. Please send it again.",
+    };
   }
   await finishPhotoTurn({
     link,
@@ -497,7 +575,15 @@ async function handlePhoto(link, from, message, staff, business) {
  * Sends the outcome of a photo step: a fixed reply (no AI), or a turn with
  * the AI when there is a note to read or instructions to check.
  */
-async function finishPhotoTurn({ link, from, staff, business, result, userLine, wamid }) {
+async function finishPhotoTurn({
+  link,
+  from,
+  staff,
+  business,
+  result,
+  userLine,
+  wamid,
+}) {
   if (!result || result.ignore) return;
   const stored = await getSessionMessages(link.link_id);
   if (result.aiText) {

@@ -210,6 +210,38 @@ export async function listLinksForUser(user_id) {
 }
 
 export async function unlinkLink(link_id, user_id) {
+  // The owner is also on the team from this number: take away only the owner
+  // access. They stay connected as the team member they are.
+  const { data: dual, error: dualErr } = await supabase
+    .from("samvaadik_wa_links")
+    .select("staff_id")
+    .eq("link_id", link_id)
+    .eq("user_id", user_id)
+    .eq("role", "owner")
+    .eq("status", "active")
+    .maybeSingle();
+  if (dualErr) throw dualErr;
+  if (dual?.staff_id) {
+    const { data: staff, error: staffErr } = await supabase
+      .from("ops_staff")
+      .select("role, status")
+      .eq("staff_id", dual.staff_id)
+      .maybeSingle();
+    if (staffErr) throw staffErr;
+    if (staff?.status === "active") {
+      const { error: downErr } = await supabase
+        .from("samvaadik_wa_links")
+        .update({ role: staff.role })
+        .eq("link_id", link_id);
+      if (downErr) throw downErr;
+      // the chat may hold campaign / account details
+      await clearSession(link_id);
+      await clearPendingAction(link_id);
+      await clearMediaAttachment(link_id);
+      return true;
+    }
+  }
+
   await supabase
     .from("samvaadik_wa_links")
     .update({ bsuid: null })
@@ -277,6 +309,10 @@ export async function consumeLinkCode(rawCode, wa_id, { bsuid = null } = {}) {
   if (existingErr) throw existingErr;
   if (!existing && bsuid) existing = await getLinkByBsuid(bsuid);
   let phoneHidden = false; // team invite accepted without seeing the number
+  // Owner and manager can be the same person on the same number. Then the
+  // link is role "owner" AND carries their staff_id.
+  let linkRole = codeRole;
+  let linkStaffId = codeRole === "owner" ? null : codeRow.staff_id;
 
   if (codeRole !== "owner") {
     // Team-member invite
@@ -310,20 +346,60 @@ export async function consumeLinkCode(rawCode, wa_id, { bsuid = null } = {}) {
         .eq("status", "active")
         .maybeSingle();
       if (onErr) throw onErr;
-      if (onNumber && onNumber.staff_id !== codeRow.staff_id) {
+      // Never attach to an existing link without seeing the real number.
+      if (
+        onNumber &&
+        (onNumber.role === "owner" || onNumber.staff_id !== codeRow.staff_id)
+      ) {
         return { error: "ALREADY_LINKED", role: codeRole };
       }
     } else if (normalizeWaId(staff.phone) !== wa_id) {
       return { error: "WRONG_NUMBER", role: codeRole };
     }
-    // This number already belongs to someone else (an account owner or
-    // another person's team link) — never take it over.
-    if (existing && existing.staff_id !== codeRow.staff_id) {
+    const ownNumber =
+      existing?.role === "owner" &&
+      existing.user_id === codeRow.user_id &&
+      (!existing.staff_id || existing.staff_id === codeRow.staff_id);
+    if (ownNumber && !phoneHidden) {
+      // The owner added themselves to their own team: keep owner access.
+      if (staff.role !== "manager") {
+        return { error: "OWNER_NEEDS_MANAGER", role: codeRole };
+      }
+      linkRole = "owner";
+    } else if (existing && existing.staff_id !== codeRow.staff_id) {
+      // This number already belongs to someone else (an account owner or
+      // another person's team link) — never take it over.
       return { error: "ALREADY_LINKED", role: codeRole };
     }
   } else if (existing && existing.role && existing.role !== "owner") {
-    // An owner code from a number that is currently a team member somewhere.
-    return { error: "TEAM_NUMBER", role: codeRole };
+    // An owner code from a number that is on a team. Allowed only for an
+    // active manager of this same business: they become owner + manager.
+    if (existing.user_id !== codeRow.user_id || !existing.staff_id) {
+      return { error: "TEAM_NUMBER", role: codeRole };
+    }
+    const { data: member, error: memberErr } = await supabase
+      .from("ops_staff")
+      .select("role, status, owner_user_id")
+      .eq("staff_id", existing.staff_id)
+      .maybeSingle();
+    if (memberErr) throw memberErr;
+    if (
+      !member ||
+      member.status !== "active" ||
+      member.owner_user_id !== codeRow.user_id
+    ) {
+      return { error: "TEAM_NUMBER", role: codeRole };
+    }
+    if (member.role !== "manager") {
+      return { error: "STAFF_NUMBER", role: codeRole };
+    }
+    linkStaffId = existing.staff_id;
+  } else if (
+    existing?.role === "owner" &&
+    existing.staff_id &&
+    existing.user_id === codeRow.user_id
+  ) {
+    linkStaffId = existing.staff_id; // re-linking keeps them on their team
   }
 
   // Mark the code used first (best-effort single-use guarantee under
@@ -348,8 +424,8 @@ export async function consumeLinkCode(rawCode, wa_id, { bsuid = null } = {}) {
         status: "active",
         linked_at: new Date().toISOString(),
         unlinked_at: null,
-        role: codeRole,
-        staff_id: codeRole === "owner" ? null : codeRow.staff_id,
+        role: linkRole,
+        staff_id: linkStaffId,
       },
       { onConflict: "wa_id" },
     )
