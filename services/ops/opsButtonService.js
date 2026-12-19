@@ -14,6 +14,7 @@ import { listTasks } from "./opsTaskService.js";
 import { markDoneFromButton } from "./opsReminderService.js";
 import { summaryData } from "./opsDigestService.js";
 import { firstName } from "./opsNotifyService.js";
+import { can, DENIED_TEXT, logDenied } from "./opsPermissionService.js";
 
 const LIST_MAX = 15;
 
@@ -58,9 +59,11 @@ export async function myTasksText(owner_user_id, staff) {
     assignedTo: staff.staff_id,
     limit: 50,
   });
-  if (!tasks.length) return `You're all caught up, ${firstName(staff.name)}. No open tasks.`;
+  if (!tasks.length)
+    return `You're all caught up, ${firstName(staff.name)}. No open tasks.`;
   const lines = tasks.slice(0, LIST_MAX).map((t, i) => line(t, i));
-  if (tasks.length > LIST_MAX) lines.push(`...and ${tasks.length - LIST_MAX} more.`);
+  if (tasks.length > LIST_MAX)
+    lines.push(`...and ${tasks.length - LIST_MAX} more.`);
   return (
     `You have ${tasks.length} open task${tasks.length === 1 ? "" : "s"}:\n${lines.join("\n")}` +
     `\n\nReply *done* when one is finished, or tell me how it's going.`
@@ -71,7 +74,8 @@ export async function teamTasksText(owner_user_id) {
   const tasks = await listTasks(owner_user_id, { limit: 50 });
   if (!tasks.length) return "Nobody on the team has an open task right now.";
   const lines = tasks.slice(0, LIST_MAX).map((t, i) => line(t, i, true));
-  if (tasks.length > LIST_MAX) lines.push(`...and ${tasks.length - LIST_MAX} more.`);
+  if (tasks.length > LIST_MAX)
+    lines.push(`...and ${tasks.length - LIST_MAX} more.`);
   return `${tasks.length} open task${tasks.length === 1 ? "" : "s"} in the team:\n${lines.join("\n")}`;
 }
 
@@ -89,13 +93,40 @@ export async function timezoneOf(owner_user_id) {
  * staff: the ops_staff row (null for the owner)
  * Returns the reply text, or null if the payload isn't one we know.
  */
-export async function handleOpsButton({ role, owner_user_id, staff, business, payload }) {
+// A button that needs a permission. The person who tapped is checked here, so
+// a forwarded or replayed button never works for someone who may not use it.
+// (Add a line here when a new button does something that needs permission.)
+export const BUTTON_PERMISSION = {
+  PAY_CONFIRM: "payment.confirm",
+  RATE_SET: "rate.set",
+};
+
+export async function handleOpsButton({
+  role,
+  owner_user_id,
+  staff,
+  business,
+  payload,
+}) {
   const [, action, arg] = String(payload).split(":");
   const isTeam = role === "staff" || role === "manager";
 
+  const needs = BUTTON_PERMISSION[action];
+  if (needs && role !== "owner" && !can(staff, needs)) {
+    await logDenied(
+      owner_user_id,
+      { role, staff_id: staff?.staff_id },
+      needs,
+      `button ${action}`,
+    );
+    return DENIED_TEXT(needs);
+  }
+
   switch (action) {
     case "SHOW_TASKS":
-      return isTeam ? myTasksText(owner_user_id, staff) : teamTasksText(owner_user_id);
+      return isTeam
+        ? myTasksText(owner_user_id, staff)
+        : teamTasksText(owner_user_id);
 
     case "TEAM_TASKS":
       return role === "staff"
@@ -112,8 +143,10 @@ export async function handleOpsButton({ role, owner_user_id, staff, business, pa
       if (!isTeam) return "Noted, thanks.";
       if (!arg) return "Noted, thanks!";
       const r = await markDoneFromButton(owner_user_id, staff, arg);
-      if (r.error) return "I couldn't find that task any more. Send *my tasks* to see what's open.";
-      if (r.already) return `*${r.task.title}* is already closed. Nothing more to do.`;
+      if (r.error)
+        return "I couldn't find that task any more. Send *my tasks* to see what's open.";
+      if (r.already)
+        return `*${r.task.title}* is already closed. Nothing more to do.`;
       if (r.needs_photo) return needsPhotoText(r.task.title);
       return (
         `Marked *${r.task.title}* as done.` +
@@ -122,7 +155,8 @@ export async function handleOpsButton({ role, owner_user_id, staff, business, pa
     }
 
     case "SUMMARY": {
-      if (role !== "owner") return "Only the business owner gets the team summary.";
+      if (role !== "owner")
+        return "Only the business owner gets the team summary.";
       const day = /^\d{4}-\d{2}-\d{2}$/.test(arg || "") ? arg : null;
       const s = await summaryData({
         owner_user_id,

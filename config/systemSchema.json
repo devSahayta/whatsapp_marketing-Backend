@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "modes": ["draft", "test", "live", "paused"],
+  "transitions": {
+    "draft": ["test", "paused"],
+    "test": ["draft", "live", "paused"],
+    "live": ["paused"],
+    "paused": ["draft", "test", "live"]
+  },
+  "key_pattern": "^[a-z][a-z0-9_]{1,39}$",
+  "settings": { "type": "object", "max_bytes": 65536 }
+}

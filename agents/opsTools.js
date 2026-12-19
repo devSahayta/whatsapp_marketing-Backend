@@ -43,6 +43,18 @@ import {
   cancelReminder,
 } from "../services/ops/opsReminderService.js";
 import { getStaffById } from "../services/ops/opsService.js";
+import {
+  PERMISSIONS,
+  BUNDLES,
+  bundleByName,
+  isPermission,
+  canActor,
+  setPermissions,
+  effectivePermissions,
+  abilityText,
+  DENIED_TEXT,
+  logDenied,
+} from "../services/ops/opsPermissionService.js";
 import { firstName, OPS_PAYLOAD } from "../services/ops/opsNotifyService.js";
 import { taskHasPhoto } from "../services/ops/opsPhotoStore.js";
 import {
@@ -283,7 +295,10 @@ const DEFS = {
             "morning_message / evening_message / daily_summary / weekly_report_message: value 'on' or 'off'. " +
             "weekly_report_day: value a day name. feature: value 'on' or 'off' and `feature` = the feature key.",
         },
-        value: { type: "string", description: "The new value, as described for the setting." },
+        value: {
+          type: "string",
+          description: "The new value, as described for the setting.",
+        },
         person: {
           type: "string",
           description:
@@ -291,16 +306,67 @@ const DEFS = {
         },
         feature: {
           type: "string",
-          enum: ["recurring", "checklists", "escalation", "photo_proof", "weekly_report"],
+          enum: [
+            "recurring",
+            "checklists",
+            "escalation",
+            "photo_proof",
+            "weekly_report",
+          ],
           description: "Only for setting = feature.",
         },
         confirmed: {
           type: "boolean",
-          description: "true only when the person said yes to this exact change in their latest message.",
+          description:
+            "true only when the person said yes to this exact change in their latest message.",
         },
       },
       required: ["setting", "value"],
     },
+  },
+  ops_set_permission: {
+    name: "ops_set_permission",
+    description:
+      "Give a team member extra abilities, or take them away. Use it for 'make Anil the cashier', 'Anil ko cashier bana do', 'Anil can set the gold rate', 'take payment confirming away from Anil'. Owner only. It changes nothing until the owner has said yes: first call it without confirmed to get the summary, ask the owner 'Confirm?', and only after their yes call it again with confirmed = true.",
+    input_schema: {
+      type: "object",
+      properties: {
+        person: { type: "string", description: "The team member's name." },
+        bundle: {
+          type: "string",
+          enum: Object.keys(BUNDLES),
+          description:
+            "A ready-made role: cashier (confirm payments), rate_setter (set the gold rate), supervisor (manage tasks, reports, contacts).",
+        },
+        grant: {
+          type: "array",
+          items: { type: "string", enum: Object.keys(PERMISSIONS) },
+          description: "Individual abilities to give.",
+        },
+        revoke: {
+          type: "array",
+          items: { type: "string", enum: Object.keys(PERMISSIONS) },
+          description:
+            "Individual abilities to take away (or, with a bundle, set remove_bundle).",
+        },
+        remove_bundle: {
+          type: "boolean",
+          description:
+            "True to take away what the bundle gives instead of giving it.",
+        },
+        confirmed: {
+          type: "boolean",
+          description: "True only after the owner has said yes to the summary.",
+        },
+      },
+      required: ["person"],
+    },
+  },
+  ops_list_permissions: {
+    name: "ops_list_permissions",
+    description:
+      "Who on the team can do what (confirm payments, set the gold rate, manage tasks...). Owner only. Read-only.",
+    input_schema: { type: "object", properties: {}, required: [] },
   },
   ops_weekly_report: {
     name: "ops_weekly_report",
@@ -534,6 +600,22 @@ const MANAGE_TOOLS = [
 // Phase 6: settings by chat (owner and managers; always confirmed first).
 const SETTING_TOOLS = ["ops_get_settings", "ops_update_setting"];
 
+// Only the owner may change who can do what.
+const OWNER_ONLY_TOOLS = ["ops_set_permission", "ops_list_permissions"];
+
+// A tool that needs a permission on top of the role. Managers have these by
+// default, so nothing changes for them; the owner has everything.
+const TOOL_PERMISSION = {
+  ops_assign_task: "tasks.manage",
+  ops_reassign_task: "tasks.manage",
+  ops_reschedule_task: "tasks.manage",
+  ops_cancel_task: "tasks.manage",
+  ops_create_recurring_task: "tasks.manage",
+  ops_pause_recurring_task: "tasks.manage",
+  ops_create_checklist: "tasks.manage",
+  ops_weekly_report: "reports.view",
+};
+
 const BY_ROLE = {
   staff: [
     "ops_my_tasks",
@@ -556,6 +638,7 @@ const BY_ROLE = {
     ...SETTING_TOOLS,
   ],
   owner: [
+    ...OWNER_ONLY_TOOLS,
     "ops_update_task",
     "ops_list_staff",
     "ops_assign_task",
@@ -590,7 +673,12 @@ export function opsToolsFor(role, opts) {
  *   permissions : (Phase 5, not used yet) the person's extra permissions
  * Returns { names: Set, tools: [definitions], features: Map }.
  */
-export async function getToolsFor(owner_user_id, role, { self = false, permissions = null } = {}) { // eslint-disable-line no-unused-vars
+export async function getToolsFor(
+  owner_user_id,
+  role,
+  { self = false, permissions = null } = {},
+) {
+  // eslint-disable-line no-unused-vars
   const features = await getFeatureMap(owner_user_id);
   if (!features.get("tasks")) return { names: new Set(), tools: [], features };
   const names = opsToolNamesFor(role, { self }).filter((n) => {
@@ -675,8 +763,14 @@ export async function executeOpsTool(name, input = {}, ctx) {
     return { error: "Something went wrong. Please try again." };
   }
   if (name === "ops_assign_task") {
-    if (!features.get("photo_proof")) input = { ...input, photo_required: false };
+    if (!features.get("photo_proof"))
+      input = { ...input, photo_required: false };
     if (!features.get("checklists")) input = { ...input, checklist: undefined };
+  }
+  const needs = TOOL_PERMISSION[name];
+  if (needs && !(await canActor(owner_user_id, actor, needs))) {
+    await logDenied(owner_user_id, actor, needs, name);
+    return { error: DENIED_TEXT(needs), permission_needed: needs };
   }
   try {
     switch (name) {
@@ -1000,6 +1094,90 @@ export async function executeOpsTool(name, input = {}, ctx) {
         return { cancelled: true, ...res };
       }
 
+      case "ops_list_permissions": {
+        const list = await listActiveStaff(owner_user_id);
+        const rows = await Promise.all(
+          list.map(async (s) => {
+            const row = await getStaffById(s.staff_id);
+            return {
+              name: s.name,
+              role: s.role,
+              can:
+                abilityText(effectivePermissions(row)) ||
+                "only their own tasks",
+              extra: (row?.permissions || []).filter(isPermission),
+            };
+          }),
+        );
+        return { team: rows };
+      }
+
+      case "ops_set_permission": {
+        const list = await listActiveStaff(owner_user_id);
+        const p = pickStaff(list, input.person);
+        if (p.error) return p;
+        const bundleKey = input.bundle ? bundleByName(input.bundle) : null;
+        if (input.bundle && !bundleKey)
+          return {
+            error: `I don't know the role "${input.bundle}".`,
+            roles: Object.keys(BUNDLES),
+          };
+        const bundlePerms = bundleKey ? BUNDLES[bundleKey] : [];
+        let grant = [...(input.grant || [])];
+        let revoke = [...(input.revoke || [])];
+        if (input.remove_bundle) revoke = [...revoke, ...bundlePerms];
+        else grant = [...grant, ...bundlePerms];
+        if (!grant.length && !revoke.length)
+          return {
+            error:
+              "Tell me what they should be able to do, for example cashier, or confirm payments.",
+          };
+        if (![...grant, ...revoke].every(isPermission))
+          return {
+            error: "Unknown ability.",
+            allowed: Object.keys(PERMISSIONS),
+          };
+
+        const row = await getStaffById(p.staff.staff_id);
+        const word =
+          grant.length && !revoke.length ? "will be able to" : "will change:";
+        const summary =
+          `${p.staff.name} (${p.staff.role}) ` +
+          [
+            grant.length ? `${word} ${abilityText(grant)}` : "",
+            revoke.length
+              ? `will no longer be able to ${abilityText(revoke)} (unless their role already allows it)`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("; ") +
+          ".";
+        // Nothing changes without the owner's yes, and never from a voice note.
+        if (input.confirmed !== true || ctx.viaVoice) {
+          return {
+            confirmation_required: true,
+            summary,
+            note: "Nothing changed yet. Ask the owner to confirm, then call again with confirmed = true.",
+          };
+        }
+        const r = await setPermissions(
+          owner_user_id,
+          p.staff.staff_id,
+          { grant, revoke },
+          actor,
+        );
+        if (r.error) return r;
+        return {
+          changed: r.changed,
+          person: p.staff.name,
+          can_now: abilityText(r.abilities) || "only their own tasks",
+          summary,
+          note: r.changed
+            ? undefined
+            : "They already had exactly this. Nothing was changed.",
+        };
+      }
+
       case "ops_weekly_report": {
         const d = await weeklyData(owner_user_id, {
           period: input.week === "last" ? "last" : "this",
@@ -1204,7 +1382,10 @@ export async function executeOpsTool(name, input = {}, ctx) {
       case "ops_update_setting": {
         let person = null;
         if (input.person) {
-          const p = pickStaff(await listActiveStaff(owner_user_id), input.person);
+          const p = pickStaff(
+            await listActiveStaff(owner_user_id),
+            input.person,
+          );
           if (p.error) return p;
           person = p.staff;
         }
