@@ -365,7 +365,20 @@ async function processIncomingUserMessage(
     const message = value?.messages?.[0];
     if (!message) return;
 
-    const from = message.from.trim();
+    // A customer who hides their phone number (WhatsApp username) arrives with
+    // no phone in message.from. The customer inbox is keyed on phone number,
+    // so there is nothing safe to save such a message under yet: say so
+    // clearly instead of crashing on .trim() of undefined.
+    const from = String(
+      message.from || value?.contacts?.[0]?.wa_id || "",
+    ).trim();
+    if (!from) {
+      console.warn(
+        "[Inbox] Message has no phone number (BSUID-only customer) - not saved to the inbox",
+        { type: message.type, bsuid: bsuidOfMessage(message, value) || null },
+      );
+      return;
+    }
     let userText = message.text?.body?.trim() || "";
     if (message.type === "button") {
       const rawPayload = message?.button?.payload || "";
@@ -745,7 +758,9 @@ export const handleIncomingMessage = async (req, res) => {
         console.error("[OpsMetaFee] status charge failed:", err);
       }
     } else {
-      console.warn("[OpsMetaFee] status webhook with invalid signature: not charged");
+      console.warn(
+        "[OpsMetaFee] status webhook with invalid signature: not charged",
+      );
     }
   }
 
