@@ -619,12 +619,57 @@ async function processIncomingUserMessage(
       }
 
       if (shouldResume) {
-        await handleBotMessage({
-          chat_id: chatRow.chat_id,
-          phone_number: from, // ← same fix here
-          user_text: engineText,
-          account_id,
-        });
+        // ── Escape hatch ────────────────────────────────────────────────────
+        // A chat pinned to a flow (especially an ai_agent flow, whose session
+        // never ends on its own) would otherwise swallow EVERY later message,
+        // so a new keyword trigger could never fire. Before resuming, check
+        // whether this text matches a DIFFERENT flow's keyword trigger; if so,
+        // end the current session and start the new flow instead.
+        let switchedFlow = false;
+
+        if (message.type !== "image") {
+          const newFlowId = await matchKeywordTrigger(engineText, account_id);
+
+          if (newFlowId && newFlowId !== chatRow.active_flow_id) {
+            console.log(
+              `🔀 [Controller] Keyword matched a different flow (${newFlowId}) — breaking out of current flow ${chatRow.active_flow_id}`,
+            );
+
+            // Close whatever session is currently running on this chat
+            await supabase
+              .from("chatbot_sessions")
+              .update({
+                status: "completed",
+                updated_at: new Date().toISOString(),
+              })
+              .eq("chat_id", chatRow.chat_id)
+              .in("status", ["active", "handed_off"]);
+
+            await supabase
+              .from("chats")
+              .update({ mode: "AI", active_flow_id: null })
+              .eq("chat_id", chatRow.chat_id);
+
+            await startBotSession({
+              chat_id: chatRow.chat_id,
+              phone_number: from,
+              flow_id: newFlowId,
+              account_id,
+              user_text: engineText,
+            });
+
+            switchedFlow = true;
+          }
+        }
+
+        if (!switchedFlow) {
+          await handleBotMessage({
+            chat_id: chatRow.chat_id,
+            phone_number: from, // ← same fix here
+            user_text: engineText,
+            account_id,
+          });
+        }
       } else if (message.type === "image") {
         // Image → only image_trigger flows can start (optionally filtered by caption)
         const caption = message.image?.caption?.trim() || "";

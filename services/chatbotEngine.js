@@ -275,23 +275,28 @@ async function loadFlowGraph(flow_id) {
   };
 }
 
-// Get the next node to execute after the current one
+// Get ALL next nodes to execute after the current one.
 // conditionLabel: "yes" | "no" | null
-function getNextNode(current_node_id, edges, nodeMap, conditionLabel = null) {
+//
+// Returns an array so a single node can fan out to multiple branches —
+// e.g. a keyword_trigger wired to BOTH a send_template node AND an ai_agent
+// node runs both, instead of silently dropping all but the first edge.
+// Condition nodes stay single-branch: they pick the one edge whose
+// condition_label matches the evaluated yes/no result.
+function getNextNodes(current_node_id, edges, nodeMap, conditionLabel = null) {
   const outgoing = edges.filter((e) => e.source_node_id === current_node_id);
 
-  if (outgoing.length === 0) return null;
+  if (outgoing.length === 0) return [];
 
-  // For condition nodes, find the matching yes/no edge
+  // For condition nodes, follow only the matching yes/no edge
   if (conditionLabel !== null) {
     const match = outgoing.find((e) => e.condition_label === conditionLabel);
-    if (match) return nodeMap[match.target_node_id] || null;
-    return null;
+    const node = match ? nodeMap[match.target_node_id] : null;
+    return node ? [node] : [];
   }
 
-  // For all other nodes, take the first outgoing edge
-  const edge = outgoing[0];
-  return nodeMap[edge.target_node_id] || null;
+  // For all other nodes, follow every outgoing edge
+  return outgoing.map((e) => nodeMap[e.target_node_id]).filter(Boolean);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1930,19 +1935,30 @@ async function runFlow({
   account_id,
   chat_id,
 }) {
-  let currentNode = startNode;
   let variables = session.variables || {};
   const session_id = session.session_id;
 
-  // Safety limit — prevents infinite loops in misconfigured flows
-  const MAX_STEPS = 20;
-  let steps = 0;
+  // Safety limit — prevents infinite loops in misconfigured flows.
+  // Counts node executions across ALL branches, not just one path.
+  const MAX_STEPS = 50;
+  const steps = { count: 0 };
 
-  while (currentNode && steps < MAX_STEPS) {
-    steps++;
+  // Branch outcomes, shared across the recursive walk:
+  //  - paused:  at least one branch stopped on a waiting node (wait_for_input /
+  //             ai_agent) and saved its node as the session's resume point.
+  //  - terminated: a branch ran end_flow / handoff_to_agent, which already
+  //             closed (or handed off) the session itself.
+  const outcome = { paused: false, terminated: false };
+
+  // Depth-first walk. A node can fan out to several next nodes; each branch
+  // is followed independently so (for example) a template send and an AI
+  // agent hanging off the same trigger both run.
+  async function walk(node) {
+    if (!node || steps.count >= MAX_STEPS || outcome.terminated) return;
+    steps.count++;
 
     const result = await executeNode({
-      node: currentNode,
+      node,
       variables,
       userText,
       phone_number,
@@ -1954,44 +1970,56 @@ async function runFlow({
     variables = result.variables ?? variables;
 
     if (!result.advance) {
-      // Terminated nodes (end_flow, handoff_to_agent) already closed the session
-      // Waiting nodes (wait_for_input, ai_agent) need state saved for next message
       const terminatedTypes = ["end_flow", "handoff_to_agent"];
-      if (!terminatedTypes.includes(currentNode.node_type)) {
-        // FIX 2: Save session state IMMEDIATELY when pausing so that any
+      if (terminatedTypes.includes(node.node_type)) {
+        // Session already closed / handed off inside the executor.
+        outcome.terminated = true;
+      } else {
+        // Waiting node (wait_for_input / ai_agent). Save state IMMEDIATELY so a
         // duplicate webhook arriving within milliseconds reads the updated
-        // node/variables and doesn't re-execute this node.
-        await updateSession(session_id, currentNode.node_id, variables);
+        // node/variables and doesn't re-execute this node. If more than one
+        // branch waits, the session can only resume from one node — the last
+        // saved wins — but the common case (one interactive branch alongside
+        // fire-and-forget branches like send_template) resumes correctly.
+        await updateSession(session_id, node.node_id, variables);
+        outcome.paused = true;
         console.log(
-          `[Engine] Paused at node: ${currentNode.node_type} — waiting for next message`,
+          `[Engine] Paused at node: ${node.node_type} — waiting for next message`,
         );
       }
       return;
     }
 
-    // Advance to next node
-    const nextNode = getNextNode(
-      currentNode.node_id,
+    const nextNodes = getNextNodes(
+      node.node_id,
       edges,
       nodeMap,
       result.conditionLabel || null,
     );
 
-    if (!nextNode) {
-      // No outgoing edges — flow is done
-      console.log("✅ [Engine] Flow reached end (no more edges)");
-      await endSession(session_id, chat_id);
-      return;
+    // No outgoing edges — this branch is finished (not the whole session).
+    for (const nextNode of nextNodes) {
+      if (outcome.terminated || steps.count >= MAX_STEPS) break;
+      await walk(nextNode);
     }
-
-    currentNode = nextNode;
   }
 
-  if (steps >= MAX_STEPS) {
+  await walk(startNode);
+
+  if (steps.count >= MAX_STEPS) {
     console.error(
       "❌ [Engine] MAX_STEPS reached — possible infinite loop in flow:",
       session.flow_id,
     );
+    await endSession(session_id, chat_id);
+    return;
+  }
+
+  // Close the session only when nothing is left waiting and nothing already
+  // terminated it. If every branch ran to its end (e.g. just sent a template),
+  // the flow is done; if any branch is waiting, keep the session alive.
+  if (!outcome.paused && !outcome.terminated) {
+    console.log("✅ [Engine] Flow reached end (all branches complete)");
     await endSession(session_id, chat_id);
   }
 }
