@@ -81,6 +81,32 @@ import {
   resolveChecklist,
   startChecklistRun,
 } from "../services/ops/opsChecklistService.js";
+import {
+  getScheme,
+  assertActive,
+  NOT_INSTALLED_TEXT,
+} from "../services/ops/opsSchemeService.js";
+import {
+  planJoin,
+  createMember,
+  listMembers,
+  RecordError,
+} from "../services/ops/opsRecordService.js";
+import {
+  planSetValues,
+  saveSetValues,
+  currentValues,
+  rateText,
+  ValueError,
+  dayLabel,
+  money,
+} from "../services/ops/opsDailyValueService.js";
+import { SystemError } from "../services/ops/opsSystemService.js";
+import {
+  signature,
+  rememberPending,
+  takePending,
+} from "../services/ops/opsPendingService.js";
 import { getFeatureMap } from "../services/ops/opsFeatureService.js";
 import { TOOL_FEATURE } from "../config/opsFeatures.js";
 import {
@@ -368,6 +394,102 @@ const DEFS = {
       "Who on the team can do what (confirm payments, set the gold rate, manage tasks...). Owner only. Read-only.",
     input_schema: { type: "object", properties: {}, required: [] },
   },
+  ops_record_create: {
+    name: "ops_record_create",
+    description:
+      "Add a new member to the gold scheme (Swarna Sanchay). Use it for 'naya member', 'new member', 'scheme mein jodo'. Needs the member's name, phone, monthly_amount (rupees), purity (22K or 24K), due_day (day of the month) and whatsapp_consent = true ONLY if the person says the member agreed to WhatsApp messages (never assume it). start_date (YYYY-MM-DD) defaults to today; tenure_months only if they say it. Nothing is saved until the person has seen the summary and said yes: first call it WITHOUT confirmed, show them the 'say' text as it is and ask them to reply yes; only after they say yes in their NEXT message call it again with the same details and confirmed = true. Say it is saved only when the result says saved.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "The member's name." },
+        phone: { type: "string", description: "The member's mobile number." },
+        monthly_amount: {
+          type: "number",
+          description: "Rupees paid every month.",
+        },
+        purity: { type: "string", enum: ["22K", "24K"] },
+        due_day: {
+          type: "integer",
+          description: "Day of the month the instalment is due (1-31).",
+        },
+        start_date: {
+          type: "string",
+          description:
+            "YYYY-MM-DD, the day the scheme starts for this member. Default today.",
+        },
+        tenure_months: {
+          type: "integer",
+          description: "Number of monthly instalments. Only if they say it.",
+        },
+        whatsapp_consent: {
+          type: "boolean",
+          description:
+            "True only if the person said the member agreed to get WhatsApp messages.",
+        },
+        confirmed: {
+          type: "boolean",
+          description: "True only after the person said yes to the summary.",
+        },
+      },
+      required: ["name", "phone", "monthly_amount", "due_day"],
+    },
+  },
+  ops_record_find: {
+    name: "ops_record_find",
+    description:
+      "Find a gold scheme member by name, phone digits or member number like SS-0014. Shows their status, monthly amount, how many instalments are paid and the next due date. Read-only.",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "A name, part of a phone number, or a member number.",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  ops_value_set: {
+    name: "ops_value_set",
+    description:
+      "Set today's gold rate per gram, e.g. 'aaj ka rate 22K 7240, 24K 7900'. values = [{ key, value }] with key gold_22k for 22K and gold_24k for 24K. The owner may also pass date (YYYY-MM-DD) for an earlier day. Nothing is saved until the person has seen the summary and said yes: first call it WITHOUT confirmed, show them the 'say' text as it is and ask them to reply yes; only after they say yes in their NEXT message call it again with the same values and confirmed = true. If the result has big_change = true, the 'say' text has a warning: show it, and when they still say yes, call again with confirmed = true AND acknowledge_big_change = true. Say it is saved only when the result says saved.",
+    input_schema: {
+      type: "object",
+      properties: {
+        values: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              key: { type: "string", description: "gold_22k or gold_24k" },
+              value: { type: "number", description: "Rupees per gram." },
+            },
+            required: ["key", "value"],
+          },
+        },
+        date: {
+          type: "string",
+          description: "YYYY-MM-DD. Owner only. Default today.",
+        },
+        confirmed: {
+          type: "boolean",
+          description: "True only after the person said yes to the summary.",
+        },
+        acknowledge_big_change: {
+          type: "boolean",
+          description:
+            "True only when the result warned about a big change and the person still said yes.",
+        },
+      },
+      required: ["values"],
+    },
+  },
+  ops_value_get: {
+    name: "ops_value_get",
+    description:
+      "Today's gold rate (22K and 24K) and when it was set. If today's rate is not set yet it gives the last known rate with its date. Read-only.",
+    input_schema: { type: "object", properties: {}, required: [] },
+  },
   ops_weekly_report: {
     name: "ops_weekly_report",
     description:
@@ -600,6 +722,16 @@ const MANAGE_TOOLS = [
 // Phase 6: settings by chat (owner and managers; always confirmed first).
 const SETTING_TOOLS = ["ops_get_settings", "ops_update_setting"];
 
+// Phase 7: gold scheme members and the daily gold rate. Offered to everyone
+// (when the business has the scheme switched on); who may actually use each
+// one is decided by TOOL_PERMISSION below.
+const SCHEME_TOOLS = [
+  "ops_record_create",
+  "ops_record_find",
+  "ops_value_set",
+  "ops_value_get",
+];
+
 // Only the owner may change who can do what.
 const OWNER_ONLY_TOOLS = ["ops_set_permission", "ops_list_permissions"];
 
@@ -614,6 +746,9 @@ const TOOL_PERMISSION = {
   ops_pause_recurring_task: "tasks.manage",
   ops_create_checklist: "tasks.manage",
   ops_weekly_report: "reports.view",
+  ops_record_create: "record.create",
+  ops_record_find: "record.view",
+  ops_value_set: "value.set",
 };
 
 const BY_ROLE = {
@@ -622,6 +757,7 @@ const BY_ROLE = {
     "ops_log_update",
     "ops_update_task",
     ...REMINDER_TOOLS,
+    ...SCHEME_TOOLS,
   ],
   manager: [
     "ops_my_tasks",
@@ -636,6 +772,7 @@ const BY_ROLE = {
     ...RECURRING_TOOLS,
     ...CHECKLIST_TOOLS,
     ...SETTING_TOOLS,
+    ...SCHEME_TOOLS,
   ],
   owner: [
     ...OWNER_ONLY_TOOLS,
@@ -649,6 +786,7 @@ const BY_ROLE = {
     ...RECURRING_TOOLS,
     ...CHECKLIST_TOOLS,
     ...SETTING_TOOLS,
+    ...SCHEME_TOOLS,
   ],
 };
 
@@ -1178,6 +1316,129 @@ export async function executeOpsTool(name, input = {}, ctx) {
         };
       }
 
+      case "ops_record_create": {
+        const scheme = await getScheme(owner_user_id);
+        if (!scheme) return { error: NOT_INSTALLED_TEXT };
+        assertActive(scheme);
+        const plan = await planJoin(owner_user_id, scheme, input, actor);
+        const sig = signature(plan.member);
+        const ok =
+          input.confirmed === true &&
+          (await takePending(
+            owner_user_id,
+            actor,
+            "record_create",
+            sig,
+            ctx.turnId,
+          ));
+        if (!ok) {
+          await rememberPending(
+            owner_user_id,
+            actor,
+            "record_create",
+            sig,
+            ctx.turnId,
+          );
+          return {
+            confirmation_required: true,
+            say: `${plan.text} Confirm? Reply *yes* to save.`,
+            note: "Nothing is saved yet. Show the 'say' text, wait for their yes, then call again with the same details and confirmed = true.",
+          };
+        }
+        const r = await createMember(owner_user_id, scheme, plan, actor);
+        return {
+          saved: true,
+          member_no: r.record_no,
+          name: plan.member.name,
+          instalments: r.due_count,
+          first_due: dayLabel(r.first_due, plan.timezone),
+          last_due: dayLabel(r.last_due, plan.timezone),
+        };
+      }
+
+      case "ops_record_find": {
+        const scheme = await getScheme(owner_user_id);
+        if (!scheme) return { error: NOT_INSTALLED_TEXT };
+        const { members, total } = await listMembers(owner_user_id, scheme, {
+          query: input.query,
+          limit: 5,
+        });
+        if (!members.length)
+          return { found: 0, note: "No member matches that." };
+        return {
+          found: total,
+          members: members.map((m) => ({
+            member_no: m.record_no,
+            name: m.contact?.name || null,
+            phone: m.contact?.phone || null,
+            status: m.status,
+            monthly_amount: Number(m.fields?.monthly_amount) || null,
+            purity: m.fields?.purity || null,
+            instalments_paid: `${m.dues_summary.paid} of ${m.dues_summary.total}`,
+            next_due: m.dues_summary.next_due_date,
+            next_amount: m.dues_summary.next_amount,
+          })),
+        };
+      }
+
+      case "ops_value_set": {
+        const scheme = await getScheme(owner_user_id);
+        if (!scheme) return { error: NOT_INSTALLED_TEXT };
+        assertActive(scheme);
+        const plan = await planSetValues(
+          owner_user_id,
+          { values: input.values, date: input.date },
+          actor,
+          scheme.settings,
+        );
+        const sig = signature({
+          date: plan.date,
+          items: plan.items.map((i) => ({ k: i.key, v: i.value })),
+        });
+        const ok =
+          input.confirmed === true &&
+          (!plan.big_change || input.acknowledge_big_change === true) &&
+          (await takePending(
+            owner_user_id,
+            actor,
+            "value_set",
+            sig,
+            ctx.turnId,
+          ));
+        if (!ok) {
+          if (
+            input.confirmed !== true ||
+            !plan.big_change ||
+            input.acknowledge_big_change === true
+          )
+            await rememberPending(
+              owner_user_id,
+              actor,
+              "value_set",
+              sig,
+              ctx.turnId,
+            );
+          return {
+            confirmation_required: true,
+            big_change: plan.big_change,
+            say: `${plan.text} Confirm? Reply *yes* to save.`,
+            note: "Nothing is saved yet. Show the 'say' text, wait for their yes, then call again with the same values and confirmed = true.",
+          };
+        }
+        await saveSetValues(owner_user_id, plan, actor);
+        return {
+          saved: true,
+          date: dayLabel(plan.date, plan.timezone),
+          rates: plan.items.map((i) => `${i.label} Rs ${money(i.value)}`),
+        };
+      }
+
+      case "ops_value_get": {
+        const scheme = await getScheme(owner_user_id);
+        if (!scheme) return { error: NOT_INSTALLED_TEXT };
+        return { rate: await rateText(owner_user_id, scheme.settings) };
+      }
+
       case "ops_weekly_report": {
         const d = await weeklyData(owner_user_id, {
           period: input.week === "last" ? "last" : "this",
@@ -1403,6 +1664,12 @@ export async function executeOpsTool(name, input = {}, ctx) {
     }
   } catch (err) {
     if (err instanceof OpsInputError) return { error: err.message };
+    if (
+      err instanceof RecordError ||
+      err instanceof ValueError ||
+      err instanceof SystemError
+    )
+      return { error: err.message };
     console.error(`[OpsTools] ${name} failed:`, err);
     return { error: "Something went wrong. Please try again." };
   }

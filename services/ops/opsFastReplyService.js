@@ -22,6 +22,8 @@ import { markDoneFromButton } from "./opsReminderService.js";
 import { summaryData } from "./opsDigestService.js";
 import { weeklyData, weeklyText } from "./opsWeeklyReportService.js";
 import { isFeatureOn } from "./opsFeatureService.js";
+import { getScheme } from "./opsSchemeService.js";
+import { rateText } from "./opsDailyValueService.js";
 import {
   myTasksText,
   teamTasksText,
@@ -91,6 +93,29 @@ const LAST_WEEK = new Set([
   "pichla hafta",
   "pichle hafte",
 ]);
+// Phase 7: today's gold rate, for everyone (only when the business has the
+// gold scheme on). Free: no AI.
+const RATE = new Set([
+  "rate",
+  "rates",
+  "gold rate",
+  "gold rates",
+  "aaj ka rate",
+  "aaj ka gold rate",
+  "aaj ka sone ka rate",
+  "today rate",
+  "todays rate",
+  "today's rate",
+  "today's gold rate",
+  "todays gold rate",
+  "gold rate today",
+  "rate today",
+  "rate kya hai",
+  "show rate",
+  "22k rate",
+  "24k rate",
+  "sona rate",
+]);
 // The owner's chat is also the marketing assistant, where words like "list"
 // or "pending" can mean contacts or campaigns. Only clearly-team words here.
 const OWNER_TASKS = new Set([
@@ -134,6 +159,7 @@ export function matchFastCommand(text) {
   if (MY_TASKS.has(t)) return { kind: "my_tasks" };
   if (TEAM_TASKS.has(t)) return { kind: "team_tasks" };
   if (SUMMARY.has(t)) return { kind: "summary" };
+  if (RATE.has(t)) return { kind: "rate" };
   if (WEEK.has(t)) return { kind: "week", period: "this" };
   if (LAST_WEEK.has(t)) return { kind: "week", period: "last" };
   const m = t.match(DONE_RE);
@@ -170,6 +196,19 @@ export function lastNumberedList(history) {
   return null;
 }
 
+/** Today's gold rate, or null when this business doesn't have the scheme. */
+async function rateReply(owner_user_id) {
+  try {
+    if (!(await isFeatureOn(owner_user_id, "systems"))) return null;
+    const scheme = await getScheme(owner_user_id);
+    if (!scheme) return null;
+    return await rateText(owner_user_id, scheme.settings);
+  } catch (err) {
+    console.error("[OpsFastReply] rate failed:", err?.message || err);
+    return null;
+  }
+}
+
 /**
  * Team member or manager. Returns the reply text, or null to let the AI
  * handle the message.
@@ -195,6 +234,7 @@ export async function fastReplyForTeam({
     if (!(await isFeatureOn(owner_user_id, "weekly_report"))) return null;
     return weeklyText(await weeklyData(owner_user_id, { period: cmd.period }));
   }
+  if (cmd.kind === "rate") return rateReply(owner_user_id);
   if (cmd.kind !== "done") return null; // "summary" from staff: let the AI answer
 
   const list = lastNumberedList(history);
@@ -265,5 +305,6 @@ export async function fastReplyForOwner({ owner_user_id, business, text }) {
       business,
     );
   }
+  if (cmd.kind === "rate") return rateReply(owner_user_id);
   return null; // "done 2" from the owner: the assistant handles it
 }

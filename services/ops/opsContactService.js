@@ -42,7 +42,7 @@ function phoneVariants(wa) {
 }
 
 /** The campaign-list contact (group_contacts) with this phone, if any. */
-async function findGroupContact(owner_user_id, wa) {
+export async function findGroupContact(owner_user_id, wa) {
   const { data, error } = await supabase
     .from("group_contacts")
     .select("contact_id")

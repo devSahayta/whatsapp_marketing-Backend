@@ -19,21 +19,35 @@ export const PERMISSIONS = {
   "team.manage": "add and remove team members",
   "reports.view": "see the team's reports",
   "payment.confirm": "confirm payments received at the counter",
-  "rate.set": "set the daily gold rate",
+  "value.set": "set the daily gold rate",
   "contacts.manage": "add and edit customer contacts",
+  "record.create": "add scheme members",
+  "record.view": "look up scheme members",
   "settings.manage": "change business settings and schedules",
 };
 
 export const ROLE_DEFAULTS = {
   owner: Object.keys(PERMISSIONS),
-  manager: ["tasks.manage", "reports.view", "contacts.manage"],
-  staff: [],
+  manager: [
+    "tasks.manage",
+    "reports.view",
+    "contacts.manage",
+    "record.create",
+    "record.view",
+  ],
+  // Staff can join and look up scheme members (Phase 7). It only does
+  // anything while the business has the scheme switched on.
+  staff: ["record.create", "record.view"],
 };
+
+// Old name -> new name. "rate.set" was renamed "value.set" in Phase 7; a
+// team member who still has the old name stored keeps the ability.
+const LEGACY = { "rate.set": "value.set" };
 
 // Friendly names the owner can use. Each one is just a set of permissions.
 export const BUNDLES = {
   cashier: ["payment.confirm"],
-  rate_setter: ["rate.set"],
+  rate_setter: ["value.set"],
   supervisor: ["tasks.manage", "reports.view", "contacts.manage"],
 };
 
@@ -57,7 +71,9 @@ export const isPermission = (p) => Object.hasOwn(PERMISSIONS, p);
 /** What this person can do: role defaults plus their own extras. */
 export function effectivePermissions(staff) {
   const role = staff?.role === "manager" ? "manager" : "staff";
-  const extra = (staff?.permissions || []).filter(isPermission);
+  const extra = (staff?.permissions || [])
+    .map((p) => LEGACY[p] || p)
+    .filter(isPermission);
   return [...new Set([...ROLE_DEFAULTS[role], ...extra])];
 }
 
@@ -128,7 +144,9 @@ export async function setPermissions(
       allowed: Object.keys(PERMISSIONS),
     };
 
-  const before = new Set((staff.permissions || []).filter(isPermission));
+  const before = new Set(
+    (staff.permissions || []).map((p) => LEGACY[p] || p).filter(isPermission),
+  );
   const next = new Set(before);
   grant.forEach((p) => next.add(p));
   revoke.forEach((p) => next.delete(p));

@@ -1,0 +1,46 @@
+{
+  "system": "gold_weight_scheme",
+  "name": "Swarna Sanchay",
+  "schema_version": 1,
+  "record_type": {
+    "key": "scheme_member",
+    "label": "Scheme member",
+    "number_prefix": "SS-",
+    "fields": [
+      { "key": "start_date", "type": "date", "required": true },
+      { "key": "monthly_amount", "type": "money", "required": true },
+      {
+        "key": "tenure_months",
+        "type": "number",
+        "default": 10,
+        "min": 1,
+        "max": 36
+      },
+      { "key": "purity", "type": "choice", "options": ["22K", "24K"] },
+      { "key": "due_day", "type": "number", "min": 1, "max": 28 },
+      { "key": "whatsapp_opt_in_at", "type": "datetime", "required": true },
+      { "key": "joined_by", "type": "staff" },
+      { "key": "call_outcome", "type": "text" },
+      { "key": "visit_date", "type": "date" }
+    ],
+    "statuses": ["active", "late", "matured", "closed", "exited"]
+  },
+  "allowed_amounts": { "mode": "min", "min": 1000, "step": 500 },
+  "dues": {
+    "count_field": "tenure_months",
+    "amount_field": "monthly_amount",
+    "start_field": "start_date",
+    "day_field": "due_day",
+    "grace_days": 5
+  },
+  "daily_values": [
+    { "key": "gold_22k", "label": "22K", "unit": "INR/g" },
+    { "key": "gold_24k", "label": "24K", "unit": "INR/g" }
+  ],
+  "rate_guard": { "max_change_percent": 5 },
+  "permissions": {
+    "value.set": ["owner"],
+    "payment.confirm": ["owner"],
+    "ledger.correct": ["owner"]
+  }
+}

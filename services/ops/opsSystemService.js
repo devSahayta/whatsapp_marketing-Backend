@@ -12,6 +12,7 @@ import { scoped } from "../../utils/scoped.js";
 import { supabase } from "../../config/supabase.js";
 import { isOpsKilled, isOpsBetaUser } from "./opsSettingsService.js";
 import { logEvent } from "./opsEventService.js";
+import { isFeatureOn } from "./opsFeatureService.js";
 
 const SCHEMA = JSON.parse(
   readFileSync(
@@ -32,11 +33,17 @@ export class SystemError extends Error {
   }
 }
 
-export const isSystemsEnabled = (owner_user_id) =>
-  !isOpsKilled() && isOpsBetaUser(owner_user_id);
+// On when the business has the "systems" feature switched on (Phase 6
+// feature registry), or while it is still on the beta list. Never when the
+// kill switch is on.
+export async function isSystemsEnabled(owner_user_id) {
+  if (isOpsKilled()) return false;
+  if (isOpsBetaUser(owner_user_id)) return true;
+  return isFeatureOn(owner_user_id, "systems");
+}
 
-function gate(owner_user_id) {
-  if (!isSystemsEnabled(owner_user_id))
+async function gate(owner_user_id) {
+  if (!(await isSystemsEnabled(owner_user_id)))
     throw new SystemError(
       "NOT_ENABLED",
       "Systems are not switched on for this account.",
@@ -56,7 +63,7 @@ function checkSettings(settings) {
 }
 
 export async function getSystem(owner_user_id, key) {
-  gate(owner_user_id);
+  await gate(owner_user_id);
   const { data, error } = await scoped(owner_user_id)
     .select("ops_systems", COLS)
     .eq("key", key)
@@ -66,7 +73,7 @@ export async function getSystem(owner_user_id, key) {
 }
 
 export async function listSystems(owner_user_id) {
-  gate(owner_user_id);
+  await gate(owner_user_id);
   const { data, error } = await scoped(owner_user_id)
     .select("ops_systems", COLS)
     .order("created_at", { ascending: true });
@@ -79,7 +86,7 @@ export async function createSystem(
   { key, name, settings = {}, wa_account_id = null },
   actor,
 ) {
-  gate(owner_user_id);
+  await gate(owner_user_id);
   if (!KEY_RE.test(String(key || "")))
     throw new SystemError(
       "BAD_KEY",
@@ -143,7 +150,7 @@ export async function updateSystemSettings(
   settings,
   actor,
 ) {
-  gate(owner_user_id);
+  await gate(owner_user_id);
   checkSettings(settings);
   const current = await getSystem(owner_user_id, key);
   if (!current) throw new SystemError("NOT_FOUND", "System not found.", 404);
@@ -182,7 +189,7 @@ export async function updateSystemSettings(
 }
 
 export async function setSystemMode(owner_user_id, key, mode, actor) {
-  gate(owner_user_id);
+  await gate(owner_user_id);
   if (!SYSTEM_MODES.includes(mode))
     throw new SystemError(
       "BAD_MODE",

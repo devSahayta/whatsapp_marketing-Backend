@@ -98,7 +98,7 @@ export async function timezoneOf(owner_user_id) {
 // (Add a line here when a new button does something that needs permission.)
 export const BUTTON_PERMISSION = {
   PAY_CONFIRM: "payment.confirm",
-  RATE_SET: "rate.set",
+  RATE_SET: "value.set",
 };
 
 export async function handleOpsButton({

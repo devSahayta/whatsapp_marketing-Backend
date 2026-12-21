@@ -1,0 +1,83 @@
+// services/ops/opsPendingService.js
+//
+// "Show first, save only after a yes" for things done by chat (Phase 7:
+// joining a member, setting the gold rate). Same rule as settings by chat:
+//
+//   1. The tool is called without confirmed. Nothing is saved. The exact
+//      request is remembered for this person for 15 minutes.
+//   2. The person says yes in a LATER message and the tool is called again
+//      with confirmed = true and the same request. It is saved only if it
+//      matches what was shown in an earlier turn, so the AI can never confirm
+//      on the person's behalf in the same reply.
+//
+// Kept in ops_settings.onboarding_state.pending_actions, one entry per
+// person and kind.
+
+import { scoped } from "../../utils/scoped.js";
+
+const PENDING_MS = 15 * 60 * 1000;
+
+const actorKey = (actor, kind) =>
+  `${kind}:${actor?.staff_id ? `staff:${actor.staff_id}` : actor?.role || "owner"}`;
+
+/** A stable text for "the same request" (ignores key order). */
+export function signature(obj) {
+  const sort = (v) =>
+    Array.isArray(v)
+      ? v.map(sort)
+      : v && typeof v === "object"
+        ? Object.fromEntries(
+            Object.keys(v)
+              .sort()
+              .map((k) => [k, sort(v[k])]),
+          )
+        : v;
+  return JSON.stringify(sort(obj));
+}
+
+async function readState(owner_user_id) {
+  const { data, error } = await scoped(owner_user_id)
+    .select("ops_settings", "onboarding_state")
+    .maybeSingle();
+  if (error) throw error;
+  return data?.onboarding_state || {};
+}
+
+async function writeState(owner_user_id, state) {
+  const { error } = await scoped(owner_user_id).update("ops_settings", {
+    onboarding_state: state,
+  });
+  if (error) throw error;
+}
+
+/** Remember what was shown to this person. */
+export async function rememberPending(owner_user_id, actor, kind, sig, turnId) {
+  const state = await readState(owner_user_id);
+  const pending = { ...(state.pending_actions || {}) };
+  pending[actorKey(actor, kind)] = {
+    sig,
+    turn: turnId || null,
+    at: new Date().toISOString(),
+  };
+  await writeState(owner_user_id, { ...state, pending_actions: pending });
+}
+
+/**
+ * True (once) only if exactly this request was shown to this person in an
+ * EARLIER message, less than 15 minutes ago.
+ */
+export async function takePending(owner_user_id, actor, kind, sig, turnId) {
+  const state = await readState(owner_user_id);
+  const pending = { ...(state.pending_actions || {}) };
+  const key = actorKey(actor, kind);
+  const p = pending[key];
+  const ok =
+    p &&
+    p.sig === sig &&
+    Date.now() - new Date(p.at).getTime() < PENDING_MS &&
+    (!turnId || p.turn !== turnId);
+  if (!ok) return false;
+  delete pending[key];
+  await writeState(owner_user_id, { ...state, pending_actions: pending });
+  return true;
+}

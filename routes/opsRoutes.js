@@ -21,6 +21,15 @@ import {
   updateLimitSettings,
 } from "../controllers/opsController.js";
 import {
+  getSchemeStatus,
+  installSchemeHandler,
+  getMembers,
+  getMemberDetail,
+  addMember,
+  getRates,
+  setRates,
+} from "../controllers/opsSchemeController.js";
+import {
   runOpsReminders,
   runOpsDigests,
   runOpsMetaRates,
@@ -48,6 +57,15 @@ router.post("/staff", ...auth, createStaff);
 router.patch("/staff/:staff_id", ...auth, patchStaff);
 router.post("/staff/:staff_id/invite", ...auth, resendInvite);
 router.delete("/staff/:staff_id", ...auth, deleteStaff);
+
+// Gold scheme (Phase 7): members, instalments and the daily gold rate
+router.get("/scheme/status", ...auth, getSchemeStatus);
+router.post("/scheme/install", ...auth, installSchemeHandler);
+router.get("/scheme/members", ...auth, getMembers);
+router.get("/scheme/members/:record_id", ...auth, getMemberDetail);
+router.post("/scheme/members", ...auth, addMember);
+router.get("/scheme/rates", ...auth, getRates);
+router.post("/scheme/rates", ...auth, setRates);
 
 router.get("/tasks", ...auth, getTasks);
 router.get("/tasks/:task_id/photos", ...auth, getTaskPhotos);
