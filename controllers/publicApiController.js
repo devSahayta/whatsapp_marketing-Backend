@@ -243,11 +243,17 @@ export const sendTemplateMessage = async (req, res) => {
     const { data: template } = await supabase
       .from("whatsapp_templates")
       .select(
-        "name, language, header_format, media_id, components, buttons, preview",
+        "name, language, category, header_format, media_id, components, buttons, preview",
       )
       .eq("account_id", wa_id)
       .eq("name", template_name)
       .maybeSingle();
+
+    // AUTHENTICATION (OTP) templates carry the same code in the body and in the
+    // copy-code button. We let callers pass it once (in `parameters`) and
+    // reuse it for the button below, so they don't have to repeat it.
+    const isAuthTemplate =
+      (template?.category || "").toUpperCase() === "AUTHENTICATION";
 
     const components = [];
 
@@ -288,9 +294,19 @@ export const sendTemplateMessage = async (req, res) => {
       const missing = [];
 
       dynamicUrlButtons.forEach((btn, i) => {
-        const value = Array.isArray(button_parameters)
+        let value = Array.isArray(button_parameters)
           ? button_parameters[i]
           : button_parameters?.[String(btn.index)];
+
+        // OTP templates: fall back to the body code when the caller didn't
+        // pass a separate button_parameters value.
+        if (
+          (value === undefined || value === null || String(value).trim() === "") &&
+          isAuthTemplate &&
+          parameters.length > 0
+        ) {
+          value = parameters[0];
+        }
 
         if (value === undefined || value === null || String(value).trim() === "") {
           missing.push(btn);

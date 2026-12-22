@@ -8,6 +8,7 @@ import {
   getOrCreateChat,
   extractTemplateButtons,
 } from "../utils/whatsappTemplateHelpers.js";
+import { buildAuthTemplateComponents } from "../utils/authTemplate.js";
 import fetch from "node-fetch";
 
 // ── Media-expiry status for a media template (IMAGE/VIDEO/DOCUMENT) ──────────
@@ -193,6 +194,24 @@ export async function createTemplate(req, res) {
       }
     }
 
+    // AUTHENTICATION (OTP) templates: Meta only accepts its own fixed format
+    const isAuth = payload.category?.toUpperCase() === "AUTHENTICATION";
+    let metaComponents = payload.components;
+    if (isAuth) {
+      const auth = buildAuthTemplateComponents(payload.components);
+      metaComponents = auth.metaComponents;
+      payload.components = auth.savedComponents;
+      // Drop form values for parts an OTP template can't have; the variables
+      // and buttons are re-derived from payload.components below
+      delete payload.variables;
+      delete payload.buttons;
+      delete payload.button_variables;
+      delete payload.header_format;
+      delete payload.header_handle;
+      delete payload.header_filename;
+      delete payload.media_id;
+    }
+
     // Extract BODY example variables safely
     let bodyVariables = [];
     const bodyComponent = payload.components?.find((c) => c.type === "BODY");
@@ -263,8 +282,10 @@ export async function createTemplate(req, res) {
               name: payload.name,
               language: payload.language,
               category: payload.category,
-              parameter_format: payload.parameter_format || "positional",
-              components: payload.components,
+              ...(!isAuth && {
+                parameter_format: payload.parameter_format || "positional",
+              }),
+              components: metaComponents,
             },
           );
           break;
