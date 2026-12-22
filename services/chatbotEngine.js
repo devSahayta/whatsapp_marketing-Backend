@@ -1135,10 +1135,24 @@ async function execAiAgent(
 
   // ── Build conversation history ────────────────────────────────────────────
   const agentHistory = variables._agent_history || [];
-  const systemPrompt = interpolate(
+  let systemPrompt = interpolate(
     agent.system_prompt || "You are a helpful assistant.",
     variables,
   );
+
+  // If the agent's instructions were edited after this conversation started,
+  // earlier assistant replies in the history came from the OLD instructions.
+  // Tell the model to follow the current ones.
+  const promptVersion = agent.updated_at || null;
+  if (
+    promptVersion &&
+    variables._agent_prompt_version &&
+    variables._agent_prompt_version !== promptVersion &&
+    agentHistory.length > 0
+  ) {
+    systemPrompt +=
+      "\n\n# IMPORTANT UPDATE\nYour instructions above were updated during this conversation. Earlier replies in this conversation may have followed older instructions. Always follow the instructions above, and do not repeat information or behaviour from earlier replies that conflicts with them.";
+  }
 
   const updatedHistory = [...agentHistory, { role: "user", content: userText }];
 
@@ -1355,6 +1369,7 @@ async function execAiAgent(
   const newVariables = {
     ...variables,
     _agent_history: newHistory,
+    _agent_prompt_version: promptVersion,
     _agent_turns_left: turnsLeft - 1,
     _last_product_name: newLastProduct,
   };
@@ -2112,7 +2127,9 @@ export async function matchImageTrigger(caption, account_id) {
     }
 
     if (catchAllFlowId) {
-      console.log(`✅ [Engine] Image trigger matched in flow: ${catchAllFlowId}`);
+      console.log(
+        `✅ [Engine] Image trigger matched in flow: ${catchAllFlowId}`,
+      );
     }
     return catchAllFlowId;
   } catch (err) {
