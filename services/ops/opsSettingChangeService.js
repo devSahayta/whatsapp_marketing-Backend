@@ -29,7 +29,15 @@ import { FEATURE_BY_KEY, ownerSwitchable } from "../../config/opsFeatures.js";
 import { reachOwner } from "./opsNotifyService.js";
 
 const PENDING_MS = 15 * 60 * 1000;
-const DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+const DAYS = [
+  "sunday",
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+];
 const DAY_LABEL = DAYS.map((d) => d[0].toUpperCase() + d.slice(1));
 
 export const SETTINGS = [
@@ -66,7 +74,10 @@ export function parseRange(raw) {
     .match(
       /(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\s*(?:-|–|to|se)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?/,
     );
-  if (!m) throw new SettingInputError("Give the quiet hours as a start and end time, like 21:00-08:00.");
+  if (!m)
+    throw new SettingInputError(
+      "Give the quiet hours as a start and end time, like 21:00-08:00.",
+    );
   const conv = (h, min, ap) => {
     let hh = Number(h);
     if (ap === "pm" && hh < 12) hh += 12;
@@ -75,7 +86,10 @@ export function parseRange(raw) {
   };
   const start = conv(m[1], m[2], m[3]);
   const end = conv(m[4], m[5], m[6]);
-  if (start === end) throw new SettingInputError("Quiet hours must start and end at different times.");
+  if (start === end)
+    throw new SettingInputError(
+      "Quiet hours must start and end at different times.",
+    );
   return { start, end };
 }
 
@@ -91,32 +105,55 @@ const clock = (hhmm) => {
  * description. person = an ops_staff row (or null = everyone / business).
  */
 export function buildChange({ setting, value, person = null, feature = null }) {
-  if (!SETTINGS.includes(setting)) throw new SettingInputError("That setting can't be changed by chat.");
+  if (!SETTINGS.includes(setting))
+    throw new SettingInputError("That setting can't be changed by chat.");
   const who = person ? person.name : "all staff";
   const v = String(value ?? "").trim();
 
   switch (setting) {
     case "quiet_hours": {
       if (/^default$/i.test(v)) {
-        if (!person) throw new SettingInputError("Say whose quiet hours should go back to the default.");
-        return { setting, person_id: person.staff_id, mode: "default", text: `Quiet hours for ${person.name}: back to the business default` };
+        if (!person)
+          throw new SettingInputError(
+            "Say whose quiet hours should go back to the default.",
+          );
+        return {
+          setting,
+          person_id: person.staff_id,
+          mode: "default",
+          text: `Quiet hours for ${person.name}: back to the business default`,
+        };
       }
       if (OFF_RE.test(v)) {
         return {
-          setting, person_id: person?.staff_id || null, mode: "off",
+          setting,
+          person_id: person?.staff_id || null,
+          mode: "off",
           text: `No quiet hours for ${who}: messages can go at any time`,
         };
       }
       const { start, end } = parseRange(v);
       return {
-        setting, person_id: person?.staff_id || null, mode: "custom", start, end,
+        setting,
+        person_id: person?.staff_id || null,
+        mode: "custom",
+        start,
+        end,
         text: `Quiet hours for ${who}: ${clock(start)} to ${clock(end)}. Urgent messages (escalations, alerts) can still go`,
       };
     }
     case "daily_limit": {
       if (/^default$/i.test(v)) {
-        if (!person) throw new SettingInputError("Say whose daily limit should go back to the default.");
-        return { setting, person_id: person.staff_id, cap: null, text: `Daily message limit for ${person.name}: back to the business default` };
+        if (!person)
+          throw new SettingInputError(
+            "Say whose daily limit should go back to the default.",
+          );
+        return {
+          setting,
+          person_id: person.staff_id,
+          cap: null,
+          text: `Daily message limit for ${person.name}: back to the business default`,
+        };
       }
       let cap;
       try {
@@ -125,7 +162,9 @@ export function buildChange({ setting, value, person = null, feature = null }) {
         throw new SettingInputError(err.message);
       }
       return {
-        setting, person_id: person?.staff_id || null, cap,
+        setting,
+        person_id: person?.staff_id || null,
+        cap,
         text: `At most ${cap} automatic messages a day for ${who} (extra ones wait until the next morning; urgent ones still go)`,
       };
     }
@@ -133,12 +172,17 @@ export function buildChange({ setting, value, person = null, feature = null }) {
     case "evening_time":
     case "summary_time":
     case "weekly_report_time": {
-      if (person) throw new SettingInputError("This setting is for the whole business, not one person.");
+      if (person)
+        throw new SettingInputError(
+          "This setting is for the whole business, not one person.",
+        );
       let t;
       try {
         t = cleanTime(v);
       } catch {
-        throw new SettingInputError("Give the time as HH:MM (24-hour), like 09:30.");
+        throw new SettingInputError(
+          "Give the time as HH:MM (24-hour), like 09:30.",
+        );
       }
       const label = {
         morning_time: "Morning task list",
@@ -152,7 +196,10 @@ export function buildChange({ setting, value, person = null, feature = null }) {
     case "evening_message":
     case "daily_summary":
     case "weekly_report_message": {
-      if (person) throw new SettingInputError("This setting is for the whole business, not one person.");
+      if (person)
+        throw new SettingInputError(
+          "This setting is for the whole business, not one person.",
+        );
       const on = onOff(v);
       const label = {
         morning_message: "Morning task list to the team",
@@ -163,18 +210,31 @@ export function buildChange({ setting, value, person = null, feature = null }) {
       return { setting, on, text: `${label}: ${on ? "ON" : "OFF"}` };
     }
     case "weekly_report_day": {
-      if (person) throw new SettingInputError("This setting is for the whole business, not one person.");
-      const d = DAYS.findIndex((x) => x.startsWith(v.toLowerCase().slice(0, 3)));
-      if (d < 0 || v.length < 3) throw new SettingInputError("Give a day of the week, like Monday.");
+      if (person)
+        throw new SettingInputError(
+          "This setting is for the whole business, not one person.",
+        );
+      const d = DAYS.findIndex((x) =>
+        x.startsWith(v.toLowerCase().slice(0, 3)),
+      );
+      if (d < 0 || v.length < 3)
+        throw new SettingInputError("Give a day of the week, like Monday.");
       return { setting, day: d, text: `Weekly report on ${DAY_LABEL[d]}` };
     }
     case "feature": {
       const key = String(feature || "").trim();
       const f = FEATURE_BY_KEY.get(key);
-      if (!f || !f.built) throw new SettingInputError("That feature isn't available.");
-      if (!ownerSwitchable(key)) throw new SettingInputError(`${f.label} is always on.`);
+      if (!f || !f.built)
+        throw new SettingInputError("That feature isn't available.");
+      if (!ownerSwitchable(key))
+        throw new SettingInputError(`${f.label} is always on.`);
       const on = onOff(v);
-      return { setting, feature: key, on, text: `${f.label}: ${on ? "ON" : "OFF"}` };
+      return {
+        setting,
+        feature: key,
+        on,
+        text: `${f.label}: ${on ? "ON" : "OFF"}`,
+      };
     }
     default:
       throw new SettingInputError("That setting can't be changed by chat.");
@@ -187,7 +247,8 @@ function signature(change) {
   return JSON.stringify(core, Object.keys(core).sort());
 }
 
-const actorKey = (actor) => (actor.staff_id ? `staff:${actor.staff_id}` : "owner");
+const actorKey = (actor) =>
+  actor.staff_id ? `staff:${actor.staff_id}` : "owner";
 
 async function readPending(owner_user_id) {
   const { data, error } = await scoped(owner_user_id)
@@ -207,6 +268,16 @@ async function writePending(owner_user_id, state) {
 async function remember(owner_user_id, actor, change, turnId) {
   const state = await readPending(owner_user_id);
   const pending = { ...(state.pending_settings || {}) };
+  const old = pending[actorKey(actor)];
+  // Same change already shown in an EARLIER message and still fresh: keep it,
+  // so showing it again in the "yes" message doesn't cancel that yes.
+  if (
+    old &&
+    old.sig === signature(change) &&
+    Date.now() - new Date(old.at).getTime() < PENDING_MS &&
+    (!turnId || old.turn !== turnId)
+  )
+    return;
   pending[actorKey(actor)] = {
     sig: signature(change),
     text: change.text,
@@ -253,7 +324,9 @@ async function apply(owner_user_id, change, actor) {
   }
   if (s === "daily_limit") {
     if (change.person_id) {
-      await updateStaff(owner_user_id, change.person_id, { daily_msg_cap: change.cap });
+      await updateStaff(owner_user_id, change.person_id, {
+        daily_msg_cap: change.cap,
+      });
     } else {
       await setLimits(owner_user_id, { daily_msg_cap: change.cap });
     }
@@ -303,7 +376,10 @@ export async function updateSettingByChat(
     throw err;
   }
 
-  if (!confirmed || !(await takePending(owner_user_id, actor, change, turnId))) {
+  if (
+    !confirmed ||
+    !(await takePending(owner_user_id, actor, change, turnId))
+  ) {
     await remember(owner_user_id, actor, change, turnId);
     return {
       confirmation_required: true,
@@ -315,7 +391,8 @@ export async function updateSettingByChat(
   try {
     await apply(owner_user_id, change, actor);
   } catch (err) {
-    if (err?.status === 400 || err instanceof SettingInputError) return { error: err.message };
+    if (err?.status === 400 || err instanceof SettingInputError)
+      return { error: err.message };
     throw err;
   }
 
@@ -337,7 +414,9 @@ export async function currentSettings(owner_user_id) {
     listFeaturesForOwner(owner_user_id),
   ]);
   return {
-    quiet_hours: limits.quiet_enabled ? `${limits.quiet_start}-${limits.quiet_end}` : "off",
+    quiet_hours: limits.quiet_enabled
+      ? `${limits.quiet_start}-${limits.quiet_end}`
+      : "off",
     daily_limit_per_person: limits.daily_msg_cap,
     morning_list: schedule.morning_enabled ? schedule.morning_time : "off",
     evening_check_in: schedule.evening_enabled ? schedule.evening_time : "off",
@@ -345,7 +424,8 @@ export async function currentSettings(owner_user_id) {
     weekly_report: schedule.weekly_report_enabled
       ? `${DAY_LABEL[schedule.weekly_report_day]} ${schedule.weekly_report_time}`
       : "off",
-    features: Object.fromEntries(features.map((f) => [f.key, f.enabled ? "on" : "off"])),
+    features: Object.fromEntries(
+      features.map((f) => [f.key, f.enabled ? "on" : "off"]),
+    ),
   };
 }
-

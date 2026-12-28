@@ -400,11 +400,13 @@ try {
     ((await scoped(o).select("ops_ledger_entries", "entry_id")).data || [])
       .length;
   ok("nothing booked yet", (await countEntries()) === 0);
+  // Never shown before, then preview + "confirmed" in one message: refused.
+  const fresh = { member: "SS-0001", amount: 4999, date: D1 };
   const t1 = nextTurn();
-  await T("ops_ledger_test_payment", pay1in, owner, t1);
+  await T("ops_ledger_test_payment", fresh, owner, t1);
   const same = await T(
     "ops_ledger_test_payment",
-    { ...pay1in, confirmed: true },
+    { ...fresh, confirmed: true },
     owner,
     t1,
   );
@@ -427,12 +429,21 @@ try {
       (await countEntries()) === 0,
     JSON.stringify(voice),
   );
+  // What the AI really did: in the "yes" message it showed the preview AGAIN
+  // and then confirmed, both in that same message. The yes must still count.
   await T("ops_ledger_test_payment", pay1in, owner, nextTurn());
+  const yesTurn = nextTurn();
+  const again1 = await T("ops_ledger_test_payment", pay1in, owner, yesTurn);
   const p1 = await T(
     "ops_ledger_test_payment",
     { ...pay1in, confirmed: true },
     owner,
-    nextTurn(),
+    yesTurn,
+  );
+  ok(
+    "preview shown again in the yes message doesn't cancel the yes",
+    again1.confirmation_required === true && p1.saved === true,
+    JSON.stringify(p1),
   );
   ok(
     "typed yes later: booked, 0.689 g",
