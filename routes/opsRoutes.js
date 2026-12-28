@@ -13,6 +13,7 @@ import {
   getScheduleSettings,
   updateScheduleSettings,
   getTasks,
+  getToday,
   getTaskPhotos,
   removeTaskPhoto,
   getFeatures,
@@ -28,6 +29,10 @@ import {
   addMember,
   getRates,
   setRates,
+  getMemberLedger,
+  addTestPayment,
+  addOpeningBalance,
+  correctLedgerEntry,
 } from "../controllers/opsSchemeController.js";
 import {
   runOpsReminders,
@@ -66,7 +71,17 @@ router.get("/scheme/members/:record_id", ...auth, getMemberDetail);
 router.post("/scheme/members", ...auth, addMember);
 router.get("/scheme/rates", ...auth, getRates);
 router.post("/scheme/rates", ...auth, setRates);
+// Gold ledger (Phase 9): read, test payments (test mode), opening balance, corrections
+router.get("/scheme/members/:record_id/ledger", ...auth, getMemberLedger);
+router.post("/scheme/members/:record_id/payments", ...auth, addTestPayment);
+router.post("/scheme/members/:record_id/opening", ...auth, addOpeningBalance);
+router.post(
+  "/scheme/members/:record_id/corrections",
+  ...auth,
+  correctLedgerEntry,
+);
 
+router.get("/today", ...auth, getToday);
 router.get("/tasks", ...auth, getTasks);
 router.get("/tasks/:task_id/photos", ...auth, getTaskPhotos);
 router.delete("/photos/:photo_id", ...auth, removeTaskPhoto);

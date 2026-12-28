@@ -28,7 +28,10 @@ import {
   removeStaffMember,
 } from "../services/ops/opsService.js";
 import { isAssistantConfigured } from "../services/samvaadikWaService.js";
-import { listTasksForDashboard } from "../services/ops/opsDashboardService.js";
+import {
+  listTasksForDashboard,
+  teamToday,
+} from "../services/ops/opsDashboardService.js";
 import { listTaskPhotos, deletePhoto } from "../services/ops/opsPhotoStore.js";
 
 const UUID_RE =
@@ -170,7 +173,10 @@ export const deleteStaff = async (req, res) => {
 export const getScheduleSettings = async (req, res) => {
   try {
     if (!(await requireEnabled(req, res))) return;
-    return res.json({ success: true, schedule: await getSchedule(req.user.user_id) });
+    return res.json({
+      success: true,
+      schedule: await getSchedule(req.user.user_id),
+    });
   } catch (err) {
     return fail(res, err, "getScheduleSettings");
   }
@@ -183,6 +189,17 @@ export const updateScheduleSettings = async (req, res) => {
     return res.json({ success: true, schedule });
   } catch (err) {
     return fail(res, err, "updateScheduleSettings");
+  }
+};
+
+// The "Today" banner on the Team page: late work, waiting invites, counts per
+// person and today's gold rates. Read-only.
+export const getToday = async (req, res) => {
+  try {
+    if (!(await requireEnabled(req, res))) return;
+    return res.json({ success: true, ...(await teamToday(req.user.user_id)) });
+  } catch (err) {
+    return fail(res, err, "getToday");
   }
 };
 

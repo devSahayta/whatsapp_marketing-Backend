@@ -85,7 +85,7 @@ export const FEATURES = [
   {
     key: "systems",
     label: "Gold scheme (Swarna Sanchay)",
-    help: "Run a savings scheme: add members on WhatsApp or the dashboard, get each member's instalment calendar, and set the daily gold rate (kept with history).",
+    help: "Run a savings scheme: add members on WhatsApp or the dashboard, get each member's instalment calendar, set the daily gold rate (kept with history), and keep each member's gold ledger in grams.",
     phase: 7,
     default: false,
     built: true,
@@ -95,6 +95,10 @@ export const FEATURES = [
       "ops_record_find",
       "ops_value_set",
       "ops_value_get",
+      "ops_ledger_get",
+      "ops_ledger_test_payment",
+      "ops_ledger_correct",
+      "ops_ledger_opening",
     ],
   },
   {

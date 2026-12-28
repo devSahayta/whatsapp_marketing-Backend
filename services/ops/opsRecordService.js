@@ -290,6 +290,20 @@ export async function createMember(
     ref_table: "ops_records",
     ref_id: out.record_id,
   });
+  // Phase 9: open the member's gold ledger now. If this fails the member is
+  // still saved, and the ledger is made the first time it is used.
+  try {
+    const { ensureLedger } = await import("./opsLedgerService.js");
+    await ensureLedger(owner_user_id, scheme, {
+      record_id: out.record_id,
+      fields: { purity: member.purity },
+    });
+  } catch (err) {
+    console.error(
+      "[OpsRecord] opening the ledger failed:",
+      err?.message || err,
+    );
+  }
   return {
     record_id: out.record_id,
     record_no: out.record_no,

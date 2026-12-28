@@ -38,6 +38,14 @@
     { "key": "gold_24k", "label": "24K", "unit": "INR/g" }
   ],
   "rate_guard": { "max_change_percent": 5 },
+  "ledger": {
+    "unit": "g",
+    "decimals": 3,
+    "rounding": "down",
+    "convert_from": "money",
+    "rate_source": "daily_value:gold_{purity}",
+    "rate_date": "payment_date"
+  },
   "permissions": {
     "value.set": ["owner"],
     "payment.confirm": ["owner"],
