@@ -1446,7 +1446,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
         const plan = await planJoin(owner_user_id, scheme, input, actor);
         const sig = signature(plan.member);
         const ok =
-          input.confirmed === true &&
+          (input.confirmed === true || ctx.userSaidYes === true) &&
           (await takePending(
             owner_user_id,
             actor,
@@ -1518,9 +1518,12 @@ export async function executeOpsTool(name, input = {}, ctx) {
           date: plan.date,
           items: plan.items.map((i) => ({ k: i.key, v: i.value })),
         });
+        // A plain typed "yes" to the preview counts, and since that preview
+        // already showed the big-change warning, it also accepts the warning.
+        const said = ctx.userSaidYes === true;
         const ok =
-          input.confirmed === true &&
-          (!plan.big_change || input.acknowledge_big_change === true) &&
+          (input.confirmed === true || said) &&
+          (!plan.big_change || input.acknowledge_big_change === true || said) &&
           (await takePending(
             owner_user_id,
             actor,
@@ -1529,18 +1532,13 @@ export async function executeOpsTool(name, input = {}, ctx) {
             ctx.turnId,
           ));
         if (!ok) {
-          if (
-            input.confirmed !== true ||
-            !plan.big_change ||
-            input.acknowledge_big_change === true
-          )
-            await rememberPending(
-              owner_user_id,
-              actor,
-              "value_set",
-              sig,
-              ctx.turnId,
-            );
+          await rememberPending(
+            owner_user_id,
+            actor,
+            "value_set",
+            sig,
+            ctx.turnId,
+          );
           return {
             confirmation_required: true,
             big_change: plan.big_change,

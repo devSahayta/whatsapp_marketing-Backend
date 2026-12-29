@@ -625,6 +625,47 @@ try {
     tyVoice.confirmation_required && tyV.confirmation_required === true,
   );
 
+  // A rate far from the last one: the preview shows a warning; a plain typed
+  // yes to that preview saves it, even when the AI forgets the flags.
+  const bigIn = {
+    values: [{ key: "gold_22k", value: 20000 }],
+    date: addDays(today, -1),
+  };
+  const big1 = await T("ops_value_set", bigIn, owner, nextTurn());
+  ok(
+    "big rate change: preview with a warning",
+    big1.confirmation_required && big1.big_change === true,
+    JSON.stringify(big1),
+  );
+  const big2 = await T("ops_value_set", bigIn, owner, nextTurn(), A, {
+    userSaidYes: true,
+  });
+  ok(
+    "typed yes to the warning saves the rate",
+    big2.saved === true,
+    JSON.stringify(big2),
+  );
+  const big3in = { values: [{ key: "gold_22k", value: 7000 }], date: today };
+  await T("ops_value_set", big3in, owner, nextTurn());
+  const big3 = await T(
+    "ops_value_set",
+    { ...big3in, confirmed: true },
+    owner,
+    nextTurn(),
+  );
+  ok(
+    "AI confirm alone still needs the warning accepted",
+    big3.confirmation_required === true,
+    JSON.stringify(big3),
+  );
+  // Adding a member: same rule
+  const mjIn = join("Nair ji", "98765 88888");
+  await T("ops_record_create", mjIn, owner, nextTurn());
+  const mj = await T("ops_record_create", mjIn, owner, nextTurn(), A, {
+    userSaidYes: true,
+  });
+  ok("typed yes saves a new member too", mj.saved === true, JSON.stringify(mj));
+
   // ── Same key twice / two at once ───────────────────────────────────────
   console.log("\nNo double booking");
   const rate1 = await Vals.valueOnDate(A, "gold_22k", D1);
@@ -1251,7 +1292,7 @@ try {
   const { data: leftA } = await scoped(A).select("ops_ledgers", "ledger_id");
   ok(
     "purging B removes only B's ledgers",
-    !pB.error && (leftB || []).length === 0 && (leftA || []).length === 6,
+    !pB.error && (leftB || []).length === 0 && (leftA || []).length === 7,
     `${pB.error?.message} ${(leftA || []).length}`,
   );
 } catch (err) {
