@@ -13,6 +13,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "crypto";
 import { ANTHROPIC_API_KEY } from "../../config/anthropic.js";
 import { getToolsFor, executeOpsTool } from "../../agents/opsTools.js";
+import { isTypedYes } from "./opsPendingService.js";
 import {
   chargeOpsStep,
   chargeOpsVoice,
@@ -285,6 +286,12 @@ export async function runOpsAssistant({
     // Money and ledger changes need a TYPED yes: true for every voice note,
     // even one that says "yes".
     fromVoice: !!voice,
+    // The person's own message is a plain typed "yes": ledger changes shown
+    // in an EARLIER message are saved even if the AI forgets confirmed.
+    userSaidYes:
+      !voice &&
+      history?.[history.length - 1]?.role === "user" &&
+      isTypedYes(history[history.length - 1].content),
     turnId: null, // set below: a setting is only saved on a LATER turn's "yes"
   };
 

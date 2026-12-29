@@ -10,6 +10,7 @@ import { getBusinessName, getStaffById } from "../services/ops/opsService.js";
 import { randomUUID } from "crypto";
 import { createGroupFromContacts } from "../services/groupImportService.js";
 import { dashboardLinkForResult } from "../utils/dashboardLinks.js";
+import { isTypedYes } from "../services/ops/opsPendingService.js";
 import {
   parseContactsFile,
   slugifyFileName,
@@ -1120,6 +1121,20 @@ export async function runSamvaadikAssistant({
   // call's token counts) so the AI Usage table can show ONE line per chat
   // message with the total credits and the input/output tokens.
   const turnId = randomUUID().slice(0, 8);
+  // The owner's own last message is a plain typed "yes" (the owner's chat is
+  // text only): ledger changes shown in an EARLIER message are then saved
+  // even if the model forgets to pass confirmed = true.
+  const lastMsg = messages[messages.length - 1];
+  const lastText =
+    typeof lastMsg?.content === "string"
+      ? lastMsg.content
+      : Array.isArray(lastMsg?.content)
+        ? lastMsg.content
+            .filter((b) => b?.type === "text")
+            .map((b) => b.text)
+            .join(" ")
+        : "";
+  const userSaidYes = lastMsg?.role === "user" && isTypedYes(lastText);
   const turnTotals = {
     calls: 0,
     input: 0, // fresh (uncached) input tokens
@@ -1466,6 +1481,7 @@ export async function runSamvaadikAssistant({
                 owner_user_id: user_id,
                 actor: opsActor,
                 turnId, // a setting is saved only on a LATER message's "yes"
+                userSaidYes,
               });
             } else {
               result = await executeTool(

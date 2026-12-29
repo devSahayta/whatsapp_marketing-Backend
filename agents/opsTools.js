@@ -1618,7 +1618,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
         });
         // Money: a voice note can be misheard, so the yes must be typed.
         const ok =
-          input.confirmed === true &&
+          (input.confirmed === true || ctx.userSaidYes === true) &&
           !(ctx.fromVoice || ctx.viaVoice) &&
           (await takePending(
             owner_user_id,
@@ -1671,7 +1671,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
         });
         // Never from a voice note: the yes must be typed.
         const ok =
-          input.confirmed === true &&
+          (input.confirmed === true || ctx.userSaidYes === true) &&
           !(ctx.fromVoice || ctx.viaVoice) &&
           (await takePending(
             owner_user_id,
@@ -1723,7 +1723,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
           n: plan.note,
         });
         const ok =
-          input.confirmed === true &&
+          (input.confirmed === true || ctx.userSaidYes === true) &&
           !(ctx.fromVoice || ctx.viaVoice) &&
           (await takePending(
             owner_user_id,

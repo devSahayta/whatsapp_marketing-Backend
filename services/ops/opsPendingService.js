@@ -20,6 +20,25 @@ const PENDING_MS = 15 * 60 * 1000;
 const actorKey = (actor, kind) =>
   `${kind}:${actor?.staff_id ? `staff:${actor.staff_id}` : actor?.role || "owner"}`;
 
+/**
+ * True when the person's own typed message is just a plain yes ("yes",
+ * "Yes!", "ok", "haan", "confirm"...). Used so a typed yes saves what was
+ * shown in an EARLIER message even when the AI forgets to pass confirmed.
+ * Anything longer or mixed ("yes but make it 4000") is not a plain yes.
+ */
+const YES_RE =
+  /^(?:yes|yes please|yess+|yeah|yep|y|ok|okay|ok confirm|confirm|confirmed|save|save it|go ahead|haan|haa|han|ha|haan ji|ji|ji haan|theek hai|thik hai|kar do|ho gaya)$/;
+export function isTypedYes(text) {
+  if (typeof text !== "string") return false;
+  const t = text
+    .toLowerCase()
+    .replace(/[\s.!,*👍✅]+$/u, "")
+    .replace(/^[\s*]+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return t.length > 0 && t.length <= 20 && YES_RE.test(t);
+}
+
 /** A stable text for "the same request" (ignores key order). */
 export function signature(obj) {
   const sort = (v) =>

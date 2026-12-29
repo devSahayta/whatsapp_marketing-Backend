@@ -29,6 +29,7 @@ const Ledger = await import("../services/ops/opsLedgerService.js");
 const Tools = await import("../agents/opsTools.js");
 const Api = await import("../controllers/opsSchemeController.js");
 const Wa = await import("../services/samvaadikWaService.js");
+const Pending = await import("../services/ops/opsPendingService.js");
 
 let passed = 0;
 let failed = 0;
@@ -548,6 +549,80 @@ try {
   ok(
     "still 0.689 g after all that",
     after.ledger.balance_units === 0.689 && after.entries[0].units === 0.689,
+  );
+
+  // ── A typed "yes" counts even if the AI forgets confirmed ─────────────
+  console.log("\nA typed yes is enough");
+  ok(
+    "plain yes words are recognised",
+    [
+      "yes",
+      "Yes!",
+      "YES",
+      "ok",
+      "haan",
+      "yes please",
+      "  yes. ",
+      "confirm",
+    ].every(Pending.isTypedYes),
+  );
+  ok(
+    "other messages are not a yes",
+    ![
+      "yes but 4000",
+      "no",
+      "yesterday",
+      "Record a test payment",
+      "",
+      "👍",
+    ].some(Pending.isTypedYes),
+  );
+  const mTy = await twoStep(
+    "ops_record_create",
+    join("Khan ji", "98765 77777"),
+    owner,
+  );
+  const tyIn = { member: mTy.second.member_no, amount: 1000, date: D1 };
+  const tyFirst = await T(
+    "ops_ledger_test_payment",
+    tyIn,
+    owner,
+    nextTurn(),
+    A,
+    { userSaidYes: true },
+  );
+  ok(
+    "a yes with no earlier preview saves nothing",
+    tyFirst.confirmation_required === true,
+  );
+  // What the logs showed: preview in one message; in the "yes" message the AI
+  // calls the tool again WITHOUT confirmed. The typed yes must still save it.
+  await T("ops_ledger_test_payment", tyIn, owner, nextTurn());
+  const ty = await T("ops_ledger_test_payment", tyIn, owner, nextTurn(), A, {
+    userSaidYes: true,
+  });
+  ok(
+    "typed yes + AI without confirmed: saved",
+    ty.saved === true,
+    JSON.stringify(ty),
+  );
+  const tyVoice = await T(
+    "ops_ledger_test_payment",
+    { ...tyIn, amount: 1500 },
+    owner,
+    nextTurn(),
+  );
+  const tyV = await T(
+    "ops_ledger_test_payment",
+    { ...tyIn, amount: 1500 },
+    owner,
+    nextTurn(),
+    A,
+    { userSaidYes: true, fromVoice: true },
+  );
+  ok(
+    "still never by voice note",
+    tyVoice.confirmation_required && tyV.confirmation_required === true,
   );
 
   // ── Same key twice / two at once ───────────────────────────────────────
@@ -1176,7 +1251,7 @@ try {
   const { data: leftA } = await scoped(A).select("ops_ledgers", "ledger_id");
   ok(
     "purging B removes only B's ledgers",
-    !pB.error && (leftB || []).length === 0 && (leftA || []).length === 5,
+    !pB.error && (leftB || []).length === 0 && (leftA || []).length === 6,
     `${pB.error?.message} ${(leftA || []).length}`,
   );
 } catch (err) {
