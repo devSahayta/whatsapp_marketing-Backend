@@ -220,8 +220,12 @@ try {
       name: "ops_reminder",
       status: "approved",
     });
+    // what Meta's approval webhook does (also clears the 30-second status cache)
+    const { recomputeChannel } = await import("../services/ops/opsTemplateRegistryService.js");
+    await recomputeChannel(rowA.channel_id);
     const before = out.length;
     const flushed = await notify.flushOutbox();
+    console.log("      flush:", JSON.stringify(flushed));
     check(flushed.sent >= 2, "once approved, the waiting messages are sent");
     check(out.slice(before).every((m) => m.channel_id === rowA.channel_id), "...from A's own number");
     const { data: sends } = await supabase
