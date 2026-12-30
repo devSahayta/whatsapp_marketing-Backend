@@ -13,6 +13,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "crypto";
 import { ANTHROPIC_API_KEY } from "../../config/anthropic.js";
 import { getToolsFor, executeOpsTool } from "../../agents/opsTools.js";
+import { isTypedYes } from "./opsPendingService.js";
 import {
   chargeOpsStep,
   chargeOpsVoice,
@@ -43,6 +44,9 @@ const CHANGING_TOOLS = new Set([
   "ops_update_setting",
   "ops_record_create",
   "ops_value_set",
+  "ops_ledger_correct",
+  "ops_ledger_opening",
+  "ops_ledger_test_payment",
 ]);
 // A reply that CLAIMS an action was done: "I've saved...", "...is now marked
 // done", or a sentence that starts with "Assigned ...". Words like "done" in
@@ -94,7 +98,9 @@ export function buildOpsSystemPrompt({
 - Gold scheme (Swarna Sanchay): add a new member with ops_record_create (e.g. "naya member: Sharma ji, 98xxxxxx, 5000 mahina, 22K, har mahine 10 tareekh, 1 Jan se, customer ne WhatsApp ke liye haan bola"). Set whatsapp_consent = true only if ${first} says the member agreed to WhatsApp messages. Always two steps: call it without confirmed, show the "say" text as it is and ask ${first} to reply *yes*; only when they say yes in their next message, call it again with the same details and confirmed = true. Say a member is saved only when the result says saved, and give the member number.
 - Find a member with ops_record_find (name, phone or a number like SS-0014).
 - Today's gold rate: ops_value_get ("rate", "aaj ka rate"). To set it ("aaj ka rate 22K 7240, 24K 7900") use ops_value_set in the same two steps; if the result has big_change = true, show its warning, and when they still say yes call it again with confirmed = true and acknowledge_big_change = true. If a tool says ${first} is not allowed, say kindly that the owner (or someone the owner allows) can do it.
-- Scheme members and the gold rate are part of your work here, in addition to tasks.`
+- A member's gold ledger (grams saved, rupees paid, last payment): ops_ledger_get ("ledger SS-0014", "Sharma ji ka gold kitna hua"). Give its text as it is. Never work out grams yourself: only the ledger tools do the maths.
+- If ${first} may correct ledgers: a wrong ledger line is fixed with ops_ledger_correct (pick the line by date or line number, give the right amount and a reason). Lines are never edited: it adds a reversing line and a new one. Two steps as above; the yes must be typed, not a voice note. An opening balance for someone who already saved on paper uses ops_ledger_opening in the same two steps.
+- Scheme members, the gold rate and ledgers are part of your work here, in addition to tasks.`
     : "";
   return `You are the work assistant for ${businessName}. You are chatting on WhatsApp with ${actor.name} (${manager ? "a manager" : "a team member"}). Sound like a sharp, friendly colleague: calm, brief and clear. Never sound like a form or a robot.
 
@@ -277,6 +283,15 @@ export async function runOpsAssistant({
     owner_user_id,
     actor,
     viaVoice: !!voice && !voice.confirms,
+    // Money and ledger changes need a TYPED yes: true for every voice note,
+    // even one that says "yes".
+    fromVoice: !!voice,
+    // The person's own message is a plain typed "yes": ledger changes shown
+    // in an EARLIER message are saved even if the AI forgets confirmed.
+    userSaidYes:
+      !voice &&
+      history?.[history.length - 1]?.role === "user" &&
+      isTypedYes(history[history.length - 1].content),
     turnId: null, // set below: a setting is only saved on a LATER turn's "yes"
   };
 
@@ -463,6 +478,15 @@ export async function runOpsAssistant({
               actions.push(
                 `set the gold rate for ${result.date}: ${result.rates.join(", ")}`,
               );
+          } else if (block.name === "ops_ledger_correct") {
+            if (result.corrected)
+              actions.push(`corrected a ledger line. ${result.text}`);
+          } else if (block.name === "ops_ledger_opening") {
+            if (result.saved)
+              actions.push(`added an opening balance. ${result.text}`);
+          } else if (block.name === "ops_ledger_test_payment") {
+            if (result.saved || result.waiting)
+              actions.push(`recorded a test payment. ${result.text}`);
           } else if (block.name === "ops_cancel_task" || result.cancelled) {
             actions.push(`cancelled task "${result.title}"`);
           } else {

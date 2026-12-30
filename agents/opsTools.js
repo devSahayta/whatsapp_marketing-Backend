@@ -103,6 +103,18 @@ import {
 } from "../services/ops/opsDailyValueService.js";
 import { SystemError } from "../services/ops/opsSystemService.js";
 import {
+  LedgerError,
+  getLedgerView,
+  planTestPayment,
+  recordTestPayment,
+  planCorrection,
+  applyCorrection,
+  planOpening,
+  applyOpening,
+  unitsText,
+  bookWaitingAfterRate,
+} from "../services/ops/opsLedgerService.js";
+import {
   signature,
   rememberPending,
   takePending,
@@ -490,6 +502,106 @@ const DEFS = {
       "Today's gold rate (22K and 24K) and when it was set. If today's rate is not set yet it gives the last known rate with its date. Read-only.",
     input_schema: { type: "object", properties: {}, required: [] },
   },
+  ops_ledger_get: {
+    name: "ops_ledger_get",
+    description:
+      "A gold scheme member's gold ledger: grams saved, rupees paid, instalments paid, the last payment and any payment waiting for that day's rate, plus the recent lines (line number, date, kind, rupees, rate, grams). Use it for 'ledger SS-0014', 'Sharma ji ka gold kitna hua'. Read-only. Give its 'text' as it is.",
+    input_schema: {
+      type: "object",
+      properties: {
+        member: {
+          type: "string",
+          description: "Member number like SS-0014, a name or phone digits.",
+        },
+      },
+      required: ["member"],
+    },
+  },
+  ops_ledger_test_payment: {
+    name: "ops_ledger_test_payment",
+    description:
+      "OWNER ONLY, and only while the scheme is in TEST MODE: record a test payment for a member, to try the ledger before real payments exist. It pays the member's next unpaid instalment (or the instalment number given) and turns the rupees into grams at that day's gold rate; if no rate is set for that day it waits and is booked when the rate is set. Two steps: first call WITHOUT confirmed, show the 'say' text as it is and ask them to reply yes; only after they say yes in their NEXT message call again with the same details and confirmed = true. Say it is saved only when the result says saved or waiting.",
+    input_schema: {
+      type: "object",
+      properties: {
+        member: {
+          type: "string",
+          description: "Member number like SS-0014, a name or phone digits.",
+        },
+        amount: { type: "number", description: "Rupees paid." },
+        date: {
+          type: "string",
+          description: "Payment date YYYY-MM-DD. Leave out for today.",
+        },
+        instalment: {
+          type: "number",
+          description:
+            "Instalment number to pay. Leave out for the next unpaid one.",
+        },
+        confirmed: { type: "boolean" },
+      },
+      required: ["member", "amount"],
+    },
+  },
+  ops_ledger_correct: {
+    name: "ops_ledger_correct",
+    description:
+      "Correct a wrong line in a member's gold ledger, e.g. 'SS-0014 ka 10 Mar wala entry galat hai, amount 4000 tha'. Ledger lines are never edited: this adds a reversing line and, if a right amount is given, a new line at the same day's rate. Pick the line by its date (YYYY-MM-DD) or by its line number from ops_ledger_get. For a payment give new_amount (rupees) or leave it out to only reverse; for an opening balance give new_grams (and new_amount). A reason is required. Two steps: first call WITHOUT confirmed, show the 'say' text as it is and ask 'Confirm?'; only after they say yes in their NEXT message (typed, not a voice note) call again with the same details and confirmed = true. Say it is corrected only when the result says corrected.",
+    input_schema: {
+      type: "object",
+      properties: {
+        member: {
+          type: "string",
+          description: "Member number like SS-0014, a name or phone digits.",
+        },
+        date: {
+          type: "string",
+          description: "Date of the wrong line, YYYY-MM-DD.",
+        },
+        line: {
+          type: "number",
+          description: "Line number of the wrong line (from ops_ledger_get).",
+        },
+        new_amount: { type: "number", description: "The right rupee amount." },
+        new_grams: {
+          type: "number",
+          description: "The right grams (opening balance lines only).",
+        },
+        reason: { type: "string", description: "Why, e.g. 'amount was 4000'." },
+        confirmed: { type: "boolean" },
+      },
+      required: ["member", "reason"],
+    },
+  },
+  ops_ledger_opening: {
+    name: "ops_ledger_opening",
+    description:
+      "Add an opening balance for a member who already saved gold before (e.g. on a paper card): the grams already saved, the rupees already paid and how many instalments (from the first) were already paid. Only for a member whose ledger has no lines yet. Two steps: first call WITHOUT confirmed, show the 'say' text as it is and ask them to reply yes; only after they say yes in their NEXT message (typed, not a voice note) call again with the same details and confirmed = true.",
+    input_schema: {
+      type: "object",
+      properties: {
+        member: {
+          type: "string",
+          description: "Member number like SS-0014, a name or phone digits.",
+        },
+        grams: {
+          type: "number",
+          description: "Grams already saved, e.g. 2.067.",
+        },
+        amount: { type: "number", description: "Rupees already paid." },
+        paid_instalments: {
+          type: "number",
+          description: "How many instalments are already paid.",
+        },
+        note: {
+          type: "string",
+          description: "Optional note, e.g. 'from paper card'.",
+        },
+        confirmed: { type: "boolean" },
+      },
+      required: ["member", "grams"],
+    },
+  },
   ops_weekly_report: {
     name: "ops_weekly_report",
     description:
@@ -730,7 +842,14 @@ const SCHEME_TOOLS = [
   "ops_record_find",
   "ops_value_set",
   "ops_value_get",
+  // Phase 9: the gold ledger
+  "ops_ledger_get",
+  "ops_ledger_correct",
+  "ops_ledger_opening",
 ];
+
+// Phase 9: test payments are the owner's, and only in test mode.
+const OWNER_SCHEME_TOOLS = ["ops_ledger_test_payment"];
 
 // Only the owner may change who can do what.
 const OWNER_ONLY_TOOLS = ["ops_set_permission", "ops_list_permissions"];
@@ -749,6 +868,9 @@ const TOOL_PERMISSION = {
   ops_record_create: "record.create",
   ops_record_find: "record.view",
   ops_value_set: "value.set",
+  ops_ledger_get: "ledger.view",
+  ops_ledger_correct: "ledger.correct",
+  ops_ledger_opening: "ledger.correct",
 };
 
 const BY_ROLE = {
@@ -787,6 +909,7 @@ const BY_ROLE = {
     ...CHECKLIST_TOOLS,
     ...SETTING_TOOLS,
     ...SCHEME_TOOLS,
+    ...OWNER_SCHEME_TOOLS,
   ],
 };
 
@@ -1323,7 +1446,7 @@ export async function executeOpsTool(name, input = {}, ctx) {
         const plan = await planJoin(owner_user_id, scheme, input, actor);
         const sig = signature(plan.member);
         const ok =
-          input.confirmed === true &&
+          (input.confirmed === true || ctx.userSaidYes === true) &&
           (await takePending(
             owner_user_id,
             actor,
@@ -1395,9 +1518,12 @@ export async function executeOpsTool(name, input = {}, ctx) {
           date: plan.date,
           items: plan.items.map((i) => ({ k: i.key, v: i.value })),
         });
+        // A plain typed "yes" to the preview counts, and since that preview
+        // already showed the big-change warning, it also accepts the warning.
+        const said = ctx.userSaidYes === true;
         const ok =
-          input.confirmed === true &&
-          (!plan.big_change || input.acknowledge_big_change === true) &&
+          (input.confirmed === true || said) &&
+          (!plan.big_change || input.acknowledge_big_change === true || said) &&
           (await takePending(
             owner_user_id,
             actor,
@@ -1406,18 +1532,13 @@ export async function executeOpsTool(name, input = {}, ctx) {
             ctx.turnId,
           ));
         if (!ok) {
-          if (
-            input.confirmed !== true ||
-            !plan.big_change ||
-            input.acknowledge_big_change === true
-          )
-            await rememberPending(
-              owner_user_id,
-              actor,
-              "value_set",
-              sig,
-              ctx.turnId,
-            );
+          await rememberPending(
+            owner_user_id,
+            actor,
+            "value_set",
+            sig,
+            ctx.turnId,
+          );
           return {
             confirmation_required: true,
             big_change: plan.big_change,
@@ -1425,11 +1546,27 @@ export async function executeOpsTool(name, input = {}, ctx) {
             note: "Nothing is saved yet. Show the 'say' text, wait for their yes, then call again with the same values and confirmed = true.",
           };
         }
-        await saveSetValues(owner_user_id, plan, actor);
+        const savedRows = await saveSetValues(owner_user_id, plan, actor);
+        // Phase 9: payments that were waiting for this day's rate are booked now.
+        let booked = 0;
+        try {
+          booked = await bookWaitingAfterRate(owner_user_id, savedRows);
+        } catch (err) {
+          console.error(
+            "[OpsTools] booking waiting payments failed:",
+            err?.message || err,
+          );
+        }
         return {
           saved: true,
           date: dayLabel(plan.date, plan.timezone),
           rates: plan.items.map((i) => `${i.label} Rs ${money(i.value)}`),
+          ...(booked
+            ? {
+                waiting_payments_booked: booked,
+                note: `Also say that ${booked} payment${booked > 1 ? "s" : ""} waiting for this rate ${booked > 1 ? "were" : "was"} booked into the ledger.`,
+              }
+            : {}),
         };
       }
 
@@ -1437,6 +1574,190 @@ export async function executeOpsTool(name, input = {}, ctx) {
         const scheme = await getScheme(owner_user_id);
         if (!scheme) return { error: NOT_INSTALLED_TEXT };
         return { rate: await rateText(owner_user_id, scheme.settings) };
+      }
+
+      // ── Phase 9: gold ledger ──────────────────────────────────────────
+      case "ops_ledger_get": {
+        const scheme = await getScheme(owner_user_id);
+        if (!scheme) return { error: NOT_INSTALLED_TEXT };
+        const v = await getLedgerView(owner_user_id, scheme, input.member);
+        return {
+          text: v.text,
+          member_no: v.member.record_no,
+          total: unitsText(v.ledger.balance_units, v.ledger),
+          rupees_paid: v.ledger.balance_money,
+          lines: v.entries.slice(-8).map((e) => ({
+            line: e.seq,
+            date: e.entry_date,
+            kind: e.kind_label,
+            rupees: e.money_amount,
+            rate: e.rate,
+            grams: e.units,
+            reversed: e.reversed || undefined,
+            note: e.note || undefined,
+          })),
+          waiting_for_rate: v.waiting.map((p) => ({
+            date: p.entry_date,
+            rupees: p.money_amount,
+          })),
+        };
+      }
+
+      case "ops_ledger_test_payment": {
+        const scheme = await getScheme(owner_user_id);
+        if (!scheme) return { error: NOT_INSTALLED_TEXT };
+        assertActive(scheme);
+        const plan = await planTestPayment(owner_user_id, scheme, actor, input);
+        const sig = signature({
+          m: plan.member.record_id,
+          a: plan.amount,
+          d: plan.date,
+          i: plan.due?.seq || 0,
+        });
+        // Money: a voice note can be misheard, so the yes must be typed.
+        const ok =
+          (input.confirmed === true || ctx.userSaidYes === true) &&
+          !(ctx.fromVoice || ctx.viaVoice) &&
+          (await takePending(
+            owner_user_id,
+            actor,
+            "ledger_payment",
+            sig,
+            ctx.turnId,
+          ));
+        if (!ok) {
+          await rememberPending(
+            owner_user_id,
+            actor,
+            "ledger_payment",
+            sig,
+            ctx.turnId,
+          );
+          return {
+            confirmation_required: true,
+            say: `${plan.text} Confirm? Reply *yes* to save.`,
+            note:
+              ctx.fromVoice || ctx.viaVoice
+                ? "Nothing is saved yet. Payments are confirmed by a typed yes, not a voice note: show the 'say' text and ask them to type yes."
+                : "Nothing is saved yet. Show the 'say' text, wait for their yes, then call again with the same details and confirmed = true.",
+          };
+        }
+        const r = await recordTestPayment(
+          owner_user_id,
+          plan,
+          actor,
+          `${sig}:${ctx.turnId || "x"}`,
+        );
+        return r.booked
+          ? {
+              saved: true,
+              text: r.text,
+              total: unitsText(r.balance_units, plan.ledger),
+            }
+          : { waiting: true, text: r.text };
+      }
+
+      case "ops_ledger_correct": {
+        const scheme = await getScheme(owner_user_id);
+        if (!scheme) return { error: NOT_INSTALLED_TEXT };
+        assertActive(scheme);
+        const plan = await planCorrection(owner_user_id, scheme, actor, input);
+        const sig = signature({
+          e: plan.entry.entry_id,
+          n: plan.replacement,
+          r: plan.reason,
+        });
+        // Never from a voice note: the yes must be typed.
+        const ok =
+          (input.confirmed === true || ctx.userSaidYes === true) &&
+          !(ctx.fromVoice || ctx.viaVoice) &&
+          (await takePending(
+            owner_user_id,
+            actor,
+            "ledger_correct",
+            sig,
+            ctx.turnId,
+          ));
+        if (!ok) {
+          await rememberPending(
+            owner_user_id,
+            actor,
+            "ledger_correct",
+            sig,
+            ctx.turnId,
+          );
+          return {
+            confirmation_required: true,
+            say: `${plan.text} Confirm? Reply *yes* to correct it.`,
+            note:
+              ctx.fromVoice || ctx.viaVoice
+                ? "Nothing changed yet. Ledger corrections are confirmed by a typed yes, not a voice note: show the 'say' text and ask them to type yes."
+                : "Nothing changed yet. Show the 'say' text, wait for their yes, then call again with the same details and confirmed = true.",
+          };
+        }
+        const r = await applyCorrection(
+          owner_user_id,
+          plan,
+          actor,
+          `${sig}:${ctx.turnId || "x"}`,
+        );
+        return {
+          corrected: true,
+          text: r.text,
+          total: unitsText(r.balance_units, plan.view.ledger),
+        };
+      }
+
+      case "ops_ledger_opening": {
+        const scheme = await getScheme(owner_user_id);
+        if (!scheme) return { error: NOT_INSTALLED_TEXT };
+        assertActive(scheme);
+        const plan = await planOpening(owner_user_id, scheme, actor, input);
+        const sig = signature({
+          m: plan.view.member.record_id,
+          u: plan.units,
+          a: plan.amount,
+          p: plan.paid_due_ids.length,
+          n: plan.note,
+        });
+        const ok =
+          (input.confirmed === true || ctx.userSaidYes === true) &&
+          !(ctx.fromVoice || ctx.viaVoice) &&
+          (await takePending(
+            owner_user_id,
+            actor,
+            "ledger_opening",
+            sig,
+            ctx.turnId,
+          ));
+        if (!ok) {
+          await rememberPending(
+            owner_user_id,
+            actor,
+            "ledger_opening",
+            sig,
+            ctx.turnId,
+          );
+          return {
+            confirmation_required: true,
+            say: `${plan.text} Confirm? Reply *yes* to save.`,
+            note:
+              ctx.fromVoice || ctx.viaVoice
+                ? "Nothing is saved yet. Opening balances are confirmed by a typed yes, not a voice note: show the 'say' text and ask them to type yes."
+                : "Nothing is saved yet. Show the 'say' text, wait for their yes, then call again with the same details and confirmed = true.",
+          };
+        }
+        const r = await applyOpening(
+          owner_user_id,
+          plan,
+          actor,
+          `${sig}:${ctx.turnId || "x"}`,
+        );
+        return {
+          saved: true,
+          text: r.text,
+          total: unitsText(r.balance_units, plan.view.ledger),
+        };
       }
 
       case "ops_weekly_report": {
@@ -1670,6 +1991,10 @@ export async function executeOpsTool(name, input = {}, ctx) {
       err instanceof SystemError
     )
       return { error: err.message };
+    if (err instanceof LedgerError)
+      return err.candidates
+        ? { error: err.message, candidates: err.candidates }
+        : { error: err.message };
     console.error(`[OpsTools] ${name} failed:`, err);
     return { error: "Something went wrong. Please try again." };
   }

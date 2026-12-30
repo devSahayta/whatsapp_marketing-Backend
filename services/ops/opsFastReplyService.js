@@ -24,6 +24,8 @@ import { weeklyData, weeklyText } from "./opsWeeklyReportService.js";
 import { isFeatureOn } from "./opsFeatureService.js";
 import { getScheme } from "./opsSchemeService.js";
 import { rateText } from "./opsDailyValueService.js";
+import { getLedgerView, LedgerError } from "./opsLedgerService.js";
+import { can } from "./opsPermissionService.js";
 import {
   myTasksText,
   teamTasksText,
@@ -139,6 +141,9 @@ const DONE_RE = new RegExp(
   `^(?:${DONE_WORD}\\s*(?:no\\.?|number|#)?\\s*(\\d{1,2})|(?:no\\.?\\s*|#)?(\\d{1,2})\\s*(?:is\\s+)?${DONE_WORD})$`,
 );
 
+const LEDGER_RE =
+  /^(?:ledger|khata|khaata|passbook|gold ledger)\s+(?:of\s+|for\s+)?(.{2,30})$/;
+
 /** Lower-case, single spaces, no punctuation at the ends. */
 export function normalizeCommand(text) {
   return String(text || "")
@@ -160,6 +165,9 @@ export function matchFastCommand(text) {
   if (TEAM_TASKS.has(t)) return { kind: "team_tasks" };
   if (SUMMARY.has(t)) return { kind: "summary" };
   if (RATE.has(t)) return { kind: "rate" };
+  // "ledger SS-0014", "khata Sharma", "passbook ss14"
+  const lg = t.match(LEDGER_RE);
+  if (lg) return { kind: "ledger", ref: lg[1].trim() };
   if (WEEK.has(t)) return { kind: "week", period: "this" };
   if (LAST_WEEK.has(t)) return { kind: "week", period: "last" };
   const m = t.match(DONE_RE);
@@ -197,6 +205,30 @@ export function lastNumberedList(history) {
 }
 
 /** Today's gold rate, or null when this business doesn't have the scheme. */
+/**
+ * A member's gold ledger in one message (Phase 9). Needs the "ledger.view"
+ * permission (owners always have it). null = let the AI handle it.
+ */
+async function ledgerReply(owner_user_id, ref, who) {
+  try {
+    if (!(await isFeatureOn(owner_user_id, "systems"))) return null;
+    const scheme = await getScheme(owner_user_id);
+    if (!scheme) return null;
+    if (!can(who, "ledger.view"))
+      return "You don't have access to scheme ledgers. The owner can give it to you.";
+    const v = await getLedgerView(owner_user_id, scheme, ref);
+    return v.text;
+  } catch (err) {
+    if (err instanceof LedgerError) {
+      if (err.code === "AMBIGUOUS")
+        return `More than one member matches "${ref}": ${err.candidates.join(", ")}. Send *ledger* with the member number, like ledger ${err.candidates[0].split(" ")[0]}.`;
+      return err.message;
+    }
+    console.error("[OpsFastReply] ledger failed:", err?.message || err);
+    return null;
+  }
+}
+
 async function rateReply(owner_user_id) {
   try {
     if (!(await isFeatureOn(owner_user_id, "systems"))) return null;
@@ -235,6 +267,11 @@ export async function fastReplyForTeam({
     return weeklyText(await weeklyData(owner_user_id, { period: cmd.period }));
   }
   if (cmd.kind === "rate") return rateReply(owner_user_id);
+  if (cmd.kind === "ledger")
+    return ledgerReply(owner_user_id, cmd.ref, {
+      role: role === "manager" ? "manager" : "staff",
+      permissions: staff?.permissions || [],
+    });
   if (cmd.kind !== "done") return null; // "summary" from staff: let the AI answer
 
   const list = lastNumberedList(history);
@@ -306,5 +343,7 @@ export async function fastReplyForOwner({ owner_user_id, business, text }) {
     );
   }
   if (cmd.kind === "rate") return rateReply(owner_user_id);
+  if (cmd.kind === "ledger")
+    return ledgerReply(owner_user_id, cmd.ref, { role: "owner" });
   return null; // "done 2" from the owner: the assistant handles it
 }

@@ -114,6 +114,9 @@ const utcDay = (s) => {
   return Date.UTC(y, m - 1, d);
 };
 const daysBetween = (a, b) => Math.round((utcDay(b) - utcDay(a)) / 86400000);
+/** "2026-12-22" -> "2026-12-21" */
+const dayBefore = (s) =>
+  new Date(utcDay(s) - 86400000).toISOString().slice(0, 10);
 
 // ── reading ─────────────────────────────────────────────────────────────────
 
@@ -152,6 +155,10 @@ export async function currentValues(owner_user_id, settings) {
   const out = [];
   for (const dv of settings?.daily_values || []) {
     const row = await valueUpTo(owner_user_id, dv.key, today);
+    // The last value of an earlier day, to show the change ("up Rs 60").
+    const prev = row
+      ? await valueUpTo(owner_user_id, dv.key, dayBefore(row.value_date))
+      : null;
     out.push({
       key: dv.key,
       label: dv.label || dv.key,
@@ -161,6 +168,12 @@ export async function currentValues(owner_user_id, settings) {
       set_at: row?.set_at || null,
       set_by: row?.set_by || null,
       is_today: !!row && row.value_date === today,
+      previous_value: prev ? Number(prev.value) : null,
+      previous_date: prev?.value_date || null,
+      change:
+        row && prev
+          ? Math.round((Number(row.value) - Number(prev.value)) * 100) / 100
+          : null,
     });
   }
   return { today, timezone: tz, values: out };

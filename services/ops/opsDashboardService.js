@@ -15,6 +15,9 @@
 import { supabase } from "../../config/supabase.js";
 import { safeTz, localNow, dayStartUtc } from "./opsDigestService.js";
 import { photoCounts } from "./opsPhotoStore.js";
+import { isFeatureOn } from "./opsFeatureService.js";
+import { getScheme } from "./opsSchemeService.js";
+import { currentValues } from "./opsDailyValueService.js";
 
 const PAGE_SIZE = 25;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -43,7 +46,10 @@ async function businessTz(owner_user_id) {
 function dayRange(tz, day) {
   const start = dayStartUtc(tz, day);
   // The next local day's start (handles days that are not exactly 24h).
-  const next = localNow(tz, new Date(start.getTime() + DAY_MS + 2 * 60 * 60 * 1000)).day;
+  const next = localNow(
+    tz,
+    new Date(start.getTime() + DAY_MS + 2 * 60 * 60 * 1000),
+  ).day;
   return { from: start.toISOString(), to: dayStartUtc(tz, next).toISOString() };
 }
 
@@ -60,7 +66,8 @@ export async function listTasksForDashboard(
   { status = "open", staff_id = null, day = null, page = 1 } = {},
 ) {
   if (!TASK_FILTERS.includes(status)) throw badInput("Unknown status filter.");
-  if (staff_id && !UUID_RE.test(staff_id)) throw badInput("Unknown team member.");
+  if (staff_id && !UUID_RE.test(staff_id))
+    throw badInput("Unknown team member.");
   if (day && !DAY_RE.test(day)) throw badInput("Please pick a valid date.");
   const pageNo = Math.min(Math.max(parseInt(page, 10) || 1, 1), 200);
 
@@ -130,7 +137,11 @@ export async function listTasksForDashboard(
       status: t.status,
       priority: t.priority || "normal",
       assigned_to: who
-        ? { staff_id: who.staff_id, name: who.name, removed: who.status === "removed" }
+        ? {
+            staff_id: who.staff_id,
+            name: who.name,
+            removed: who.status === "removed",
+          }
         : null,
       created_by: t.created_by ? by?.name || "A team member" : "You",
       due_at: t.due_at,
@@ -154,7 +165,11 @@ export async function listTasksForDashboard(
     // still have tasks (so their old work can be looked up).
     people: (staffRes.data || [])
       .filter((s) => s.status !== "removed" || hasTasks.has(s.staff_id))
-      .map((s) => ({ staff_id: s.staff_id, name: s.name, removed: s.status === "removed" }))
+      .map((s) => ({
+        staff_id: s.staff_id,
+        name: s.name,
+        removed: s.status === "removed",
+      }))
       .sort((a, b) => a.removed - b.removed || a.name.localeCompare(b.name)),
   };
 }
@@ -180,5 +195,100 @@ async function taskCounts(owner_user_id, tz, now) {
     open: open.count || 0,
     overdue: overdue.count || 0,
     done_today: doneToday.count || 0,
+  };
+}
+
+/**
+ * The "Today" banner on the Team page: what needs the owner's attention now.
+ *   counts      open, late (due time passed), due_today (still to come today),
+ *               done_today
+ *   late_tasks  the 3 most late open tasks, with who has them
+ *   waiting     people invited who haven't replied YES yet
+ *   people      open and late task counts for each team member
+ *   rates       today's gold rates (only when the gold scheme is on and set up)
+ * Read-only, and limited to the signed-in owner's own data.
+ */
+export async function teamToday(owner_user_id) {
+  const tz = await businessTz(owner_user_id);
+  const now = new Date();
+  const today = localNow(tz, now).day;
+  const range = dayRange(tz, today);
+
+  const [openRes, doneRes, staffRes] = await Promise.all([
+    supabase
+      .from("ops_tasks")
+      .select("task_id, title, assigned_to, due_at")
+      .eq("owner_user_id", owner_user_id)
+      .in("status", OPEN)
+      .limit(5000),
+    supabase
+      .from("ops_tasks")
+      .select("task_id", { count: "exact", head: true })
+      .eq("owner_user_id", owner_user_id)
+      .eq("status", "done")
+      .gte("completed_at", range.from)
+      .lt("completed_at", range.to),
+    supabase
+      .from("ops_staff")
+      .select("staff_id, name, status, created_at")
+      .eq("owner_user_id", owner_user_id)
+      .neq("status", "removed"),
+  ]);
+  for (const r of [openRes, doneRes, staffRes]) if (r.error) throw r.error;
+
+  const staff = staffRes.data || [];
+  const names = new Map(staff.map((s) => [s.staff_id, s.name]));
+  const people = {};
+  for (const s of staff) people[s.staff_id] = { open: 0, late: 0 };
+
+  const nowMs = now.getTime();
+  const fromMs = new Date(range.from).getTime();
+  const toMs = new Date(range.to).getTime();
+  const late = [];
+  let dueToday = 0;
+  for (const t of openRes.data || []) {
+    const due = t.due_at ? new Date(t.due_at).getTime() : null;
+    const isLate = due !== null && due < nowMs;
+    if (isLate) late.push(t);
+    else if (due !== null && due >= fromMs && due < toMs) dueToday += 1;
+    const p = people[t.assigned_to];
+    if (p) {
+      p.open += 1;
+      if (isLate) p.late += 1;
+    }
+  }
+  late.sort((a, b) => new Date(a.due_at) - new Date(b.due_at));
+
+  let rates = null;
+  if (await isFeatureOn(owner_user_id, "systems")) {
+    const scheme = await getScheme(owner_user_id);
+    if (scheme) rates = await currentValues(owner_user_id, scheme.settings);
+  }
+
+  return {
+    today,
+    timezone: tz,
+    counts: {
+      open: (openRes.data || []).length,
+      late: late.length,
+      due_today: dueToday,
+      done_today: doneRes.count || 0,
+    },
+    late_tasks: late.slice(0, 3).map((t) => ({
+      task_id: t.task_id,
+      title: t.title,
+      due_at: t.due_at,
+      staff_id: t.assigned_to,
+      staff_name: names.get(t.assigned_to) || null,
+    })),
+    waiting: staff
+      .filter((s) => s.status === "invited")
+      .map((s) => ({
+        staff_id: s.staff_id,
+        name: s.name,
+        invited_at: s.created_at,
+      })),
+    people,
+    rates,
   };
 }

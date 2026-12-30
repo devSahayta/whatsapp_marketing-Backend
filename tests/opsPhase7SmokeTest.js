@@ -60,6 +60,11 @@ const nextTurn = () => `t${++turn}`;
 
 async function cleanup() {
   for (const o of [A, B]) {
+    // Phase 9: members get gold ledgers, which only this function can remove.
+    await supabase.rpc("ops_ledger_purge_business", {
+      p_owner: o,
+      p_confirm: `${o}:DELETE-ALL-LEDGERS`,
+    });
     await supabase.from("ops_events").delete().eq("owner_user_id", o);
     await supabase.from("ops_daily_values").delete().eq("owner_user_id", o);
     await supabase.from("ops_dues").delete().eq("owner_user_id", o);

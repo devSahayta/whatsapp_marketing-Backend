@@ -23,6 +23,8 @@ export const PERMISSIONS = {
   "contacts.manage": "add and edit customer contacts",
   "record.create": "add scheme members",
   "record.view": "look up scheme members",
+  "ledger.view": "see scheme members' gold ledgers",
+  "ledger.correct": "correct scheme ledger entries and add opening balances",
   "settings.manage": "change business settings and schedules",
 };
 
@@ -34,10 +36,13 @@ export const ROLE_DEFAULTS = {
     "contacts.manage",
     "record.create",
     "record.view",
+    "ledger.view",
   ],
-  // Staff can join and look up scheme members (Phase 7). It only does
-  // anything while the business has the scheme switched on.
-  staff: ["record.create", "record.view"],
+  // Staff can join and look up scheme members (Phase 7) and read a member's
+  // gold ledger at the counter (Phase 9). It only does anything while the
+  // business has the scheme switched on. Correcting a ledger is owner-only
+  // unless the owner gives "ledger.correct" to someone.
+  staff: ["record.create", "record.view", "ledger.view"],
 };
 
 // Old name -> new name. "rate.set" was renamed "value.set" in Phase 7; a

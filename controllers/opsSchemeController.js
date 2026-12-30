@@ -29,6 +29,16 @@ import {
   currentValues,
   valueHistory,
 } from "../services/ops/opsDailyValueService.js";
+import {
+  getLedgerView,
+  planTestPayment,
+  recordTestPayment,
+  planCorrection,
+  applyCorrection,
+  planOpening,
+  applyOpening,
+  bookWaitingAfterRate,
+} from "../services/ops/opsLedgerService.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -288,8 +298,183 @@ export const setRates = async (req, res) => {
     const rows = await saveSetValues(req.user.user_id, plan, actor, {
       source: "dashboard",
     });
-    return res.status(201).json({ success: true, saved: rows });
+    // Phase 9: payments that were waiting for this day's rate are booked now.
+    let booked = 0;
+    try {
+      booked = await bookWaitingAfterRate(req.user.user_id, rows);
+    } catch (err) {
+      console.error(
+        "❌ ops scheme booking waiting payments:",
+        err?.message || err,
+      );
+    }
+    return res
+      .status(201)
+      .json({ success: true, saved: rows, waiting_payments_booked: booked });
   } catch (err) {
     return fail(res, err, "setRates");
+  }
+};
+
+// ── Phase 9: the gold ledger ────────────────────────────────────────────────
+// Same rules as the chat tools: without confirm = a preview (nothing saved);
+// with confirm = saved. request_id (a uuid the page makes when it shows the
+// preview) makes a double click save only once.
+
+function recordIdOrFail(req, res) {
+  if (!UUID_RE.test(req.params.record_id || "")) {
+    res
+      .status(400)
+      .json({ success: false, error: "That member id isn't valid." });
+    return null;
+  }
+  return req.params.record_id;
+}
+
+function requestIdOrFail(b, res) {
+  if (!UUID_RE.test(String(b.request_id || ""))) {
+    res.status(400).json({
+      success: false,
+      error: "Please check the details again before saving.",
+      code: "REQUEST_ID_REQUIRED",
+    });
+    return null;
+  }
+  return b.request_id;
+}
+
+/** The member's ledger: every line, totals, payments waiting for a rate. */
+export const getMemberLedger = async (req, res) => {
+  try {
+    const scheme = await requireScheme(req, res);
+    if (!scheme) return;
+    const id = recordIdOrFail(req, res);
+    if (!id) return;
+    const v = await getLedgerView(req.user.user_id, scheme, id);
+    return res.json({
+      success: true,
+      ...v,
+      test_mode: scheme.system.mode === "test",
+      can_correct: true, // the dashboard is the owner's
+    });
+  } catch (err) {
+    return fail(res, err, "ledger");
+  }
+};
+
+/** Test payment (test mode only). */
+export const addTestPayment = async (req, res) => {
+  try {
+    const scheme = await requireScheme(req, res);
+    if (!scheme) return;
+    assertActive(scheme);
+    const id = recordIdOrFail(req, res);
+    if (!id) return;
+    const b = req.body || {};
+    const actor = ownerActor();
+    const plan = await planTestPayment(req.user.user_id, scheme, actor, {
+      member: id,
+      amount: b.amount,
+      date: b.date,
+      instalment: b.instalment,
+    });
+    if (b.confirm !== true) {
+      return res.json({
+        success: true,
+        preview: true,
+        text: plan.text,
+        waiting: !plan.rate,
+        units: plan.units,
+        rate: plan.rate ? Number(plan.rate.value) : null,
+        instalment: plan.due?.seq || null,
+      });
+    }
+    const key = requestIdOrFail(b, res);
+    if (!key) return;
+    const r = await recordTestPayment(
+      req.user.user_id,
+      plan,
+      actor,
+      `dash:${key}`,
+      {
+        source: "dashboard",
+      },
+    );
+    return res.status(201).json({
+      success: true,
+      booked: r.booked,
+      waiting: r.waiting,
+      text: r.text,
+    });
+  } catch (err) {
+    return fail(res, err, "testPayment");
+  }
+};
+
+/** Opening balance for a member who already saved on paper. */
+export const addOpeningBalance = async (req, res) => {
+  try {
+    const scheme = await requireScheme(req, res);
+    if (!scheme) return;
+    assertActive(scheme);
+    const id = recordIdOrFail(req, res);
+    if (!id) return;
+    const b = req.body || {};
+    const actor = ownerActor();
+    const plan = await planOpening(req.user.user_id, scheme, actor, {
+      member: id,
+      grams: b.grams,
+      amount: b.amount,
+      paid_instalments: b.paid_instalments,
+      note: b.note,
+    });
+    if (b.confirm !== true)
+      return res.json({ success: true, preview: true, text: plan.text });
+    const key = requestIdOrFail(b, res);
+    if (!key) return;
+    const r = await applyOpening(req.user.user_id, plan, actor, `dash:${key}`);
+    return res.status(201).json({ success: true, saved: true, text: r.text });
+  } catch (err) {
+    return fail(res, err, "opening");
+  }
+};
+
+/** Correct one line: a reversing line + (optionally) the right one. */
+export const correctLedgerEntry = async (req, res) => {
+  try {
+    const scheme = await requireScheme(req, res);
+    if (!scheme) return;
+    assertActive(scheme);
+    const id = recordIdOrFail(req, res);
+    if (!id) return;
+    const b = req.body || {};
+    const actor = ownerActor();
+    const plan = await planCorrection(req.user.user_id, scheme, actor, {
+      member: id,
+      line: b.line,
+      new_amount: b.new_amount,
+      new_grams: b.new_grams,
+      reason: b.reason,
+    });
+    if (b.confirm !== true)
+      return res.json({
+        success: true,
+        preview: true,
+        text: plan.text,
+        new_total: plan.new_total,
+      });
+    const key = requestIdOrFail(b, res);
+    if (!key) return;
+    const r = await applyCorrection(
+      req.user.user_id,
+      plan,
+      actor,
+      `dash:${key}`,
+    );
+    return res
+      .status(201)
+      .json({ success: true, corrected: true, text: r.text });
+  } catch (err) {
+    return fail(res, err, "correct");
   }
 };
