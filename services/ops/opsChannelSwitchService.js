@@ -174,16 +174,23 @@ export async function listNumbers(owner_user_id) {
     .select("phone_number_id, owner_user_id")
     .in("phone_number_id", numbers.map((n) => n.id));
   const takenBy = new Map((taken || []).map((t) => [t.phone_number_id, t.owner_user_id]));
-  return numbers.map((n) => ({
-    phone_number_id: n.id,
-    number: n.display_phone_number,
-    name: n.verified_name || null,
-    status: n.status || null,
-    quality: n.quality_rating || null,
-    same_as_customers: n.id === acc.phone_number_id,
-    usable: !takenBy.has(n.id) || takenBy.get(n.id) === owner_user_id,
-    connected: !n.status || n.status === "CONNECTED",
-  }));
+  // The Samvaadik (shared) number can never be a business's own team number:
+  // inbound on it always routes to the shared channel.
+  const sharedId = sharedChannel().phone_number_id;
+  return numbers.map((n) => {
+    const is_samvaadik = !!sharedId && n.id === String(sharedId);
+    return {
+      phone_number_id: n.id,
+      number: n.display_phone_number,
+      name: n.verified_name || null,
+      status: n.status || null,
+      quality: n.quality_rating || null,
+      same_as_customers: n.id === acc.phone_number_id,
+      is_samvaadik,
+      usable: !is_samvaadik && (!takenBy.has(n.id) || takenBy.get(n.id) === owner_user_id),
+      connected: !n.status || n.status === "CONNECTED",
+    };
+  });
 }
 
 export async function chooseNumber(owner_user_id, phone_number_id) {
