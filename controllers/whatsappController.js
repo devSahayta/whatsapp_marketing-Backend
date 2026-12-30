@@ -29,35 +29,63 @@ import {
   getLinkByBsuid,
 } from "../services/waIdentityService.js";
 import {
-  getLinkByWaId,
   normalizeWaId,
 } from "../services/samvaadikWaService.js";
 import crypto from "crypto";
+import {
+  channelForInbound,
+  runWithChannel,
+} from "../services/ops/opsChannelService.js";
+import { onTemplateStatusWebhook } from "../services/ops/opsTemplateRegistryService.js";
+
+/** Phase 8: a link on this channel for this phone, including 'pending' (asked to move here). */
+async function knownOnChannel(channel, from) {
+  const { data, error } = await supabase
+    .from("samvaadik_wa_links")
+    .select("link_id")
+    .eq("wa_id", from)
+    .eq("channel_id", channel.channel_id)
+    .in("status", ["active", "pending"])
+    .limit(1);
+  if (error) throw error;
+  return !!data?.length;
+}
 
 /**
- * Decides whether an incoming message on the assistant number is meant for
- * the assistant. A dedicated assistant number (not in whatsapp_accounts):
- * always. A number that customers also use: only a "LINK XXXXXX" message or
- * a message from a phone linked to the assistant — everything else belongs
- * to the customer's chat. Any lookup error → customer path (safe default).
+ * Decides whether an incoming message on a team-assistant number is meant for
+ * the assistant (Phase 8: the shared Samvaadik number, or a business's own).
+ *   - a dedicated number (shared one not in whatsapp_accounts, or a business's
+ *     team-only number): always
+ *   - a number customers also use: only a "LINK XXXXXX" message or a message
+ *     from a person linked on this number. Everyone else is a customer and
+ *     goes on to the chatbot as before (staff check first, then the rest).
+ * Any lookup error -> customer path (safe default).
  */
-async function isAssistantMessage(phoneNumberId, message) {
+export async function isAssistantMessage(channel, message) {
   try {
-    const { count, error } = await supabase
-      .from("whatsapp_accounts")
-      .select("wa_id", { count: "exact", head: true })
-      .eq("phone_number_id", phoneNumberId);
-    if (error) throw error;
-    if (!count) return true; // dedicated assistant number
+    if (channel.isShared) {
+      const { count, error } = await supabase
+        .from("whatsapp_accounts")
+        .select("wa_id", { count: "exact", head: true })
+        .eq("phone_number_id", channel.phone_number_id);
+      if (error) throw error;
+      if (!count) return true; // dedicated assistant number
+    } else if (!channel.shares_customer_number) {
+      return true; // the business's team-only number
+    }
 
     const text = message?.type === "text" ? message.text?.body || "" : "";
     if (/^\s*link\s*[:\-]?\s*[a-z0-9]{6}\s*[.!]?\s*$/i.test(text)) return true;
 
     const bsuid = bsuidOfMessage(message);
-    if (bsuid && (await getLinkByBsuid(bsuid).catch(() => null))) return true;
+    if (
+      bsuid &&
+      (await getLinkByBsuid(bsuid, { channel, statuses: ["active", "pending"] }).catch(() => null))
+    )
+      return true;
 
     const from = normalizeWaId(message?.from);
-    return !!(from && (await getLinkByWaId(from)));
+    return !!(from && (await knownOnChannel(channel, from)));
   } catch (err) {
     console.error("[SamvaadikWA] isAssistantMessage check failed:", err);
     return false;
@@ -71,9 +99,19 @@ async function isAssistantMessage(phoneNumberId, message) {
  * are unchanged. Without a configured secret the check is skipped (with a
  * warning) so local testing still works.
  */
-function isValidMetaSignature(req) {
-  const secret =
-    process.env.ASSISTANT_WEBHOOK_APP_SECRET || process.env.META_APP_SECRET;
+function isValidMetaSignature(req, channel = null) {
+  // Phase 8: a business's own number reaches us through the app it connected
+  // with; any of our app secrets proves the call came from Meta.
+  const secrets = [
+    ...new Set(
+      [
+        channel && !channel.isShared ? channel.app_secret : null,
+        process.env.ASSISTANT_WEBHOOK_APP_SECRET,
+        process.env.META_APP_SECRET,
+      ].filter(Boolean),
+    ),
+  ];
+  const secret = secrets[0];
   if (!secret) {
     console.warn(
       "[SamvaadikWA] META_APP_SECRET not set — webhook signature NOT verified",
@@ -82,12 +120,13 @@ function isValidMetaSignature(req) {
   }
   const header = req.headers["x-hub-signature-256"];
   if (!header || !req.rawBody) return false;
-  const expected =
-    "sha256=" +
-    crypto.createHmac("sha256", secret).update(req.rawBody).digest("hex");
   const a = Buffer.from(String(header));
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  return secrets.some((sec) => {
+    const b = Buffer.from(
+      "sha256=" + crypto.createHmac("sha256", sec).update(req.rawBody).digest("hex"),
+    );
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  });
 }
 
 /* ─── Webhook Forwarding ────────────────────────────────────────────────────
@@ -735,6 +774,11 @@ export const handleIncomingMessage = async (req, res) => {
 
   if (change?.field === "message_template_status_update") {
     try {
+      // Phase 8: a Team template on a business's own number (kept out of
+      // whatsapp_templates, so the normal handling below finds nothing)
+      await onTemplateStatusWebhook(value).catch((err) =>
+        console.error("[OpsTemplates] status webhook failed:", err),
+      );
       await handleTemplateStatusUpdate(wabaId, value);
     } catch (err) {
       console.error("Template status webhook handler error:", err);
@@ -766,20 +810,24 @@ export const handleIncomingMessage = async (req, res) => {
   // only "LINK XXXXXX" and messages from linked phones go to the assistant;
   // every other message is the customer's and is handled as before.
   // See samvaadikWaController.js.
+  // Phase 8: the number it arrived on decides the channel (the shared
+  // Samvaadik number, or a business's own number once its team uses it).
+  const assistantChannel = value?.messages
+    ? await channelForInbound(phoneNumberId)
+    : null;
   if (
-    value?.messages &&
-    process.env.ASSISTANT_PHONE_NUMBER_ID &&
-    phoneNumberId === process.env.ASSISTANT_PHONE_NUMBER_ID &&
-    (await isAssistantMessage(phoneNumberId, value.messages[0]))
+    assistantChannel &&
+    (await isAssistantMessage(assistantChannel, value.messages[0]))
   ) {
     // The assistant can create campaigns and send messages for an account,
     // so only act on requests that really come from Meta.
-    if (!isValidMetaSignature(req)) {
+    if (!isValidMetaSignature(req, assistantChannel)) {
       console.warn("[SamvaadikWA] Rejected webhook with invalid signature");
       return res.sendStatus(401);
     }
     res.sendStatus(200);
-    waitUntil(processAssistantInbound(value));
+    // every send and link lookup while handling it uses this number
+    waitUntil(runWithChannel(assistantChannel, () => processAssistantInbound(value)));
     return;
   }
 

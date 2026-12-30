@@ -30,6 +30,15 @@ import {
   setRates,
 } from "../controllers/opsSchemeController.js";
 import {
+  getChannel,
+  getNumbers,
+  putChannel,
+  postTemplates,
+  checkTemplates,
+  postLive,
+  postSwitchBack,
+} from "../controllers/opsChannelController.js";
+import {
   runOpsReminders,
   runOpsDigests,
   runOpsMetaRates,
@@ -51,6 +60,14 @@ router.get("/settings/limits", ...auth, getLimitSettings);
 router.put("/settings/limits", ...auth, updateLimitSettings);
 router.get("/features", ...auth, getFeatures);
 router.put("/features/:key", ...auth, updateFeature);
+// Phase 8: the team on the business's own WhatsApp number
+router.get("/channel", ...auth, getChannel);
+router.get("/channel/numbers", ...auth, getNumbers);
+router.put("/channel", ...auth, putChannel);
+router.post("/channel/templates", ...auth, postTemplates);
+router.post("/channel/templates/check", ...auth, checkTemplates);
+router.post("/channel/live", ...auth, postLive);
+router.post("/channel/switch-back", ...auth, postSwitchBack);
 
 router.get("/staff", ...auth, getStaff);
 router.post("/staff", ...auth, createStaff);

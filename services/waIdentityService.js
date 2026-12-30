@@ -12,6 +12,11 @@
 // number was never known.
 
 import { supabase } from "../config/supabase.js";
+import { pickChannel } from "./ops/opsChannelService.js";
+
+// Phase 8: a BSUID is scoped to the business that owns the WhatsApp number,
+// so on a business's own number the same person has a different BSUID. Every
+// lookup here is for the channel of the message being handled.
 
 const BSUID_RE = /^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$/;
 
@@ -29,13 +34,14 @@ export function bsuidOfMessage(message, value = null) {
   return isBsuid(id) ? id : null;
 }
 
-export async function getLinkByBsuid(bsuid) {
+export async function getLinkByBsuid(bsuid, { channel = null, statuses = ["active"] } = {}) {
   if (!bsuid) return null;
   const { data, error } = await supabase
     .from("samvaadik_wa_links")
-    .select("link_id, user_id, wa_id, status, role, staff_id, bsuid")
+    .select("link_id, user_id, wa_id, status, role, staff_id, bsuid, channel_id")
     .eq("bsuid", bsuid)
-    .eq("status", "active")
+    .eq("channel_id", pickChannel(channel).channel_id)
+    .in("status", statuses)
     .maybeSingle();
   if (error) throw error;
   return data || null;
@@ -44,11 +50,13 @@ export async function getLinkByBsuid(bsuid) {
 /** Puts this BSUID on this link (and its staff row), and nowhere else. */
 export async function saveBsuid(link, bsuid) {
   if (!link || !bsuid) return;
+  const channel = pickChannel(null);
   try {
     let q = await supabase
       .from("samvaadik_wa_links")
       .update({ bsuid: null })
       .eq("bsuid", bsuid)
+      .eq("channel_id", channel.channel_id)
       .neq("link_id", link.link_id);
     if (q.error) throw q.error;
     q = await supabase
@@ -56,7 +64,8 @@ export async function saveBsuid(link, bsuid) {
       .update({ bsuid })
       .eq("link_id", link.link_id);
     if (q.error) throw q.error;
-    if (link.staff_id) {
+    // ops_staff.bsuid is the person's id on the shared Samvaadik number
+    if (link.staff_id && channel.isShared) {
       q = await supabase
         .from("ops_staff")
         .update({ bsuid: null })
@@ -92,7 +101,7 @@ async function handleSystemMessage(message) {
     .from("samvaadik_wa_links")
     .update({ bsuid: null })
     .eq("link_id", link.link_id);
-  if (link.staff_id) {
+  if (link.staff_id && pickChannel(null).isShared) {
     await supabase
       .from("ops_staff")
       .update({ bsuid: null })
@@ -125,7 +134,8 @@ export async function resolveSender(value, normalizePhone) {
   if (!bsuid) return phone ? { from: phone, bsuid: null } : null;
 
   try {
-    const known = await getLinkByBsuid(bsuid);
+    // 'pending' too: someone asked to move to this number, replying YES
+    const known = await getLinkByBsuid(bsuid, { statuses: ["active", "pending"] });
     if (known) return { from: known.wa_id, bsuid };
     if (!phone) return { from: bsuid, bsuid };
 
@@ -133,7 +143,8 @@ export async function resolveSender(value, normalizePhone) {
       .from("samvaadik_wa_links")
       .select("link_id, staff_id, bsuid")
       .eq("wa_id", phone)
-      .eq("status", "active")
+      .eq("channel_id", pickChannel(null).channel_id)
+      .in("status", ["active", "pending"])
       .maybeSingle();
     if (error) throw error;
     if (link?.bsuid && link.bsuid !== bsuid)

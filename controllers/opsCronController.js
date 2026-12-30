@@ -30,6 +30,12 @@ import {
   refreshMetaRates,
 } from "../services/ops/opsMetaFeeService.js";
 
+import {
+  dailyChannelCheck,
+  isTokenCheckTime,
+} from "../services/ops/opsChannelSwitchService.js";
+import { flushOutbox } from "../services/ops/opsNotifyService.js";
+
 function authorized(req) {
   const secret = process.env.CRON_SECRET;
   return !!secret && req.headers["x-cron-secret"] === secret;
@@ -40,7 +46,14 @@ export async function runOpsReminders(req, res) {
     return res.status(401).json({ message: "Unauthorized" });
   try {
     const result = await processDueReminders({ limit: 10, budgetMs: 7000 });
-    res.json({ success: true, ...result });
+    // Phase 8: messages that waited for a template on a business's own number
+    let outbox = null;
+    try {
+      outbox = await flushOutbox();
+    } catch (err) {
+      console.error("[OpsCron] outbox failed:", err.message);
+    }
+    res.json({ success: true, ...result, outbox: outbox || undefined });
   } catch (err) {
     console.error("[OpsCron] reminders failed:", err);
     res.status(500).json({ success: false, message: err.message });
@@ -88,11 +101,21 @@ export async function runOpsDigests(req, res) {
       console.error("[OpsCron] Meta rate refresh failed:", err.message);
     }
 
+    // Phase 8: template approvals on businesses' own numbers (backup for a
+    // missed webhook), and once a day their Meta connection.
+    let channels = null;
+    try {
+      channels = await dailyChannelCheck({ tokens: isTokenCheckTime() });
+    } catch (err) {
+      console.error("[OpsCron] channel check failed:", err.message);
+    }
+
     res.json({
       success: true,
       ...result,
       recurring,
       escalations,
+      channels: channels || undefined,
       meta_rates: metaRates?.saved ?? undefined,
       photos_expired: photos?.expired || 0,
     });

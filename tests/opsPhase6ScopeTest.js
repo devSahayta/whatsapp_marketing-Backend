@@ -42,6 +42,8 @@ const check = (ok, msg) => {
 const TABLES = [
   ["ops_features", { feature_key: "zz_scope_test", enabled: true }, "feature_key"],
   ["ops_documents", { title: "zz scope test", kind: "other" }, "title"],
+  // Phase 8
+  ["ops_outbox", { wa_id: "910000000000", template_key: "zz_scope_test" }, "template_key"],
 ];
 
 for (const [table, row, keyCol] of TABLES) {

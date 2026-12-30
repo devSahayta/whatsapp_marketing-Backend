@@ -15,7 +15,10 @@ import {
   reachOwner,
   firstName,
   OPS_PAYLOAD,
+  routeFor,
+  ownerWaIds,
 } from "./opsNotifyService.js";
+import { getTeamChannel, runWithChannel } from "./opsChannelService.js";
 import { latestPhotoForTask, metaMediaIdForPhoto } from "./opsPhotoStore.js";
 
 export const TASK_STATUSES = ["open", "in_progress", "done", "cancelled"];
@@ -399,14 +402,11 @@ export async function notifyStaffMember(staff, text, template = null) {
  * conversation. Without saving it, the assistant has no idea it was sent and
  * gets confused when the person replies to it.
  */
-export async function rememberInChat(wa_id, text) {
+export async function rememberInChat(wa_id, text, owner_user_id = null) {
   try {
-    const { data: link } = await supabase
-      .from("samvaadik_wa_links")
-      .select("link_id")
-      .eq("wa_id", wa_id)
-      .eq("status", "active")
-      .maybeSingle();
+    // Phase 8: the chat on the number this person is reached on
+    const route = await routeFor(wa_id, owner_user_id);
+    const link = route?.link || null;
     if (!link) return;
     const history = await getSessionMessages(link.link_id);
     await saveSessionMessages(link.link_id, [
@@ -419,14 +419,7 @@ export async function rememberInChat(wa_id, text) {
 }
 
 export async function waIdsForOwner(owner_user_id) {
-  const { data, error } = await supabase
-    .from("samvaadik_wa_links")
-    .select("wa_id")
-    .eq("user_id", owner_user_id)
-    .eq("role", "owner")
-    .eq("status", "active");
-  if (error) throw error;
-  return (data || []).map((r) => r.wa_id);
+  return ownerWaIds(owner_user_id); // Phase 8: on the number the team uses
 }
 
 /**
@@ -441,11 +434,15 @@ export async function waIdsForOwner(owner_user_id) {
  */
 export async function notifyTaskCreator(owner_user_id, rawTask, text, done = null) {
   let image = null;
+  let imageChannelId = null;
   if (done) {
     try {
       const photo = await latestPhotoForTask(rawTask.task_id);
       if (photo) {
-        image = await metaMediaIdForPhoto(photo);
+        // Phase 8: put the photo on the number the team uses
+        const team = await getTeamChannel(owner_user_id);
+        imageChannelId = team.channel_id;
+        image = await runWithChannel(team, () => metaMediaIdForPhoto(photo));
         if (!image) text += "\nThe photo is on the Tasks tab of your dashboard.";
       }
     } catch (err) {
@@ -485,11 +482,11 @@ export async function notifyTaskCreator(owner_user_id, rawTask, text, done = nul
     if (rawTask.created_by) {
       const { data } = await supabase
         .from("ops_staff")
-        .select("name, phone, status")
+        .select("staff_id, owner_user_id, name, phone, status")
         .eq("staff_id", rawTask.created_by)
         .maybeSingle();
       if (data && data.status === "active") {
-        return await reachStaff(data, { text, template: template(data.name), image });
+        return await reachStaff(data, { text, template: template(data.name), image, imageChannelId });
       }
       return { ok: false, error: "creator not active" };
     }
@@ -502,6 +499,7 @@ export async function notifyTaskCreator(owner_user_id, rawTask, text, done = nul
       text,
       template: template(owner?.name),
       image,
+      imageChannelId,
     });
   } catch (err) {
     console.error("[OpsTasks] notifyTaskCreator failed:", err);

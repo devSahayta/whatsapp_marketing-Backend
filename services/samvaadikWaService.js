@@ -26,6 +26,14 @@ import {
   getLinkByBsuid,
   saveBsuid,
 } from "./waIdentityService.js";
+import {
+  SHARED_CHANNEL_ID,
+  pickChannel,
+  sharedChannel,
+  getTeamChannel,
+  waMeFor,
+  prettyNumber,
+} from "./ops/opsChannelService.js";
 
 const GRAPH_BASE = "https://graph.facebook.com/v21.0";
 // Same pattern as whatsappTemplateController.js — Node's built-in globals,
@@ -88,10 +96,20 @@ export function getDryRunOutbox() {
   return dryRunOutbox;
 }
 
-function waMeLink(code) {
-  const assistantNumber = process.env.ASSISTANT_WHATSAPP_BUSINESS_NUMBER;
-  if (!assistantNumber) return null;
-  return `https://wa.me/${assistantNumber}?text=${encodeURIComponent(`LINK ${code}`)}`;
+// Phase 8: which number (and token) a send uses. `channel` given = that one,
+// otherwise the channel of the message being handled, otherwise the shared
+// Samvaadik number. See services/ops/opsChannelService.js.
+function creds(channel) {
+  const ch = pickChannel(channel);
+  return {
+    channel: ch,
+    phoneNumberId: ch.phone_number_id,
+    token: ch.token,
+  };
+}
+
+function waMeLink(code, channel = null) {
+  return waMeFor(channel, `LINK ${code}`);
 }
 
 function generateCode() {
@@ -125,6 +143,7 @@ export async function startLinkCode(user_id) {
     .select("link_id", { count: "exact", head: true })
     .eq("user_id", user_id)
     .eq("role", "owner") // team members' links don't use up the owner's 5 slots
+    .eq("channel_id", SHARED_CHANNEL_ID) // owner links on the business's own number don't either
     .eq("status", "active");
 
   if (countErr) throw countErr;
@@ -150,7 +169,7 @@ export async function startLinkCode(user_id) {
     code,
     expires_at,
     expires_in_minutes: LINK_CODE_TTL_MINUTES,
-    wa_me_link: waMeLink(code),
+    wa_me_link: waMeLink(code, null),
   };
 }
 
@@ -163,7 +182,9 @@ export async function startLinkCode(user_id) {
  * Any older unused code for the same person is cancelled.
  */
 export async function createStaffCode(owner_user_id, staff_id, role = "staff") {
-  if (!isAssistantConfigured()) {
+  // Phase 8: the invite opens the number this business's team uses.
+  const teamChannel = await getTeamChannel(owner_user_id);
+  if (teamChannel.isShared && !isAssistantConfigured()) {
     const err = new Error(
       "The WhatsApp Assistant is not available yet. Please try again later.",
     );
@@ -194,7 +215,8 @@ export async function createStaffCode(owner_user_id, staff_id, role = "staff") {
     code,
     expires_at,
     expires_in_hours: STAFF_CODE_TTL_HOURS,
-    wa_me_link: waMeLink(code),
+    wa_me_link: waMeLink(code, teamChannel),
+    number: prettyNumber(teamChannel),
   };
 }
 
@@ -204,6 +226,7 @@ export async function listLinksForUser(user_id) {
     .select("link_id, wa_id, status, linked_at, unlinked_at")
     .eq("user_id", user_id)
     .eq("role", "owner") // team members are shown on the Team page instead
+    .eq("channel_id", SHARED_CHANNEL_ID) // the Integrations card is the Samvaadik number
     .order("linked_at", { ascending: false });
   if (error) throw error;
   return data || [];
@@ -261,12 +284,16 @@ export async function unlinkLink(link_id, user_id) {
   return !!data;
 }
 
-/** Active link for an inbound wa_id, or null if this number isn't linked. */
-export async function getLinkByWaId(wa_id) {
+/**
+ * Active link for an inbound wa_id ON THIS CHANNEL (Phase 8: the same person
+ * can be linked on several numbers), or null if this number isn't linked.
+ */
+export async function getLinkByWaId(wa_id, channel = null) {
   const { data, error } = await supabase
     .from("samvaadik_wa_links")
-    .select("link_id, user_id, wa_id, status, role, staff_id")
+    .select("link_id, user_id, wa_id, status, role, staff_id, channel_id")
     .eq("wa_id", wa_id)
+    .eq("channel_id", pickChannel(channel).channel_id)
     .eq("status", "active")
     .maybeSingle();
   if (error) throw error;
@@ -298,12 +325,31 @@ export async function consumeLinkCode(rawCode, wa_id, { bsuid = null } = {}) {
     return { error: "EXPIRED", role: codeRole };
   }
 
+  // Phase 8: a code works only on the number it was made for. Checked before
+  // the code is used, so the person can still send it to the right number.
+  const channel = pickChannel(null);
+  if (codeRole === "owner" && !channel.isShared) {
+    return { error: "OWNER_CODE_HERE", role: codeRole, number: prettyNumber(sharedChannel()) };
+  }
+  if (codeRole !== "owner") {
+    const teamChannel = await getTeamChannel(codeRow.user_id);
+    if (teamChannel.channel_id !== channel.channel_id) {
+      return {
+        error: "WRONG_CHANNEL",
+        role: codeRole,
+        number: prettyNumber(teamChannel),
+        wa_me_link: waMeLink(code, teamChannel),
+      };
+    }
+  }
+
   // All safety checks happen BEFORE the code is used up, so a wrong attempt
   // (for example a forwarded invite) never burns the real person's code.
   let { data: existing, error: existingErr } = await supabase
     .from("samvaadik_wa_links")
     .select("link_id, user_id, role, staff_id")
     .eq("wa_id", wa_id)
+    .eq("channel_id", channel.channel_id)
     .eq("status", "active")
     .maybeSingle();
   if (existingErr) throw existingErr;
@@ -343,6 +389,7 @@ export async function consumeLinkCode(rawCode, wa_id, { bsuid = null } = {}) {
         .from("samvaadik_wa_links")
         .select("link_id, user_id, role, staff_id")
         .eq("wa_id", wa_id)
+        .eq("channel_id", channel.channel_id)
         .eq("status", "active")
         .maybeSingle();
       if (onErr) throw onErr;
@@ -426,8 +473,9 @@ export async function consumeLinkCode(rawCode, wa_id, { bsuid = null } = {}) {
         unlinked_at: null,
         role: linkRole,
         staff_id: linkStaffId,
+        channel_id: channel.channel_id,
       },
-      { onConflict: "wa_id" },
+      { onConflict: "channel_id,wa_id" },
     )
     .select("link_id, user_id, role, staff_id")
     .single();
@@ -593,9 +641,10 @@ export async function clearMediaAttachment(link_id) {
  * utils/whatsappMedia.js, which uses WHATSAPP_TOKEN for that other case and
  * would be the wrong token here).
  */
-export async function downloadAssistantMedia(mediaId) {
-  const token = process.env.ASSISTANT_WA_TOKEN;
-  if (!token) throw new Error("ASSISTANT_WA_TOKEN not configured");
+export async function downloadAssistantMedia(mediaId, channel = null) {
+  // Phase 8: media sent to a business's own number is read with its token.
+  const { token } = creds(channel);
+  if (!token) throw new Error("assistant number token not configured");
 
   const metaResp = await axios.get(`${GRAPH_BASE}/${mediaId}`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -730,9 +779,8 @@ export async function attachMediaToExistingTemplate(user_id, wt_id, media_id) {
  * the assistant works — a turn can take several seconds. Best effort only:
  * failures are logged and ignored.
  */
-export async function markReadWithTyping(messageId) {
-  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
-  const token = process.env.ASSISTANT_WA_TOKEN;
+export async function markReadWithTyping(messageId, channel = null) {
+  const { phoneNumberId, token } = creds(channel);
   if (isDryRun()) return;
   if (!messageId || !phoneNumberId || !token) return;
   try {
@@ -783,18 +831,17 @@ function splitForWhatsApp(text) {
  * failures are logged and swallowed, since by this point the webhook has
  * already returned 200 to Meta and there is no HTTP response left to fail.
  */
-export async function sendAssistantWhatsAppText(to, text) {
+export async function sendAssistantWhatsAppText(to, text, channel = null) {
+  const { phoneNumberId, token, channel: ch } = creds(channel);
   if (isDryRun()) {
     const body = String(text || "").trim() || "(empty reply)";
-    dryRunOutbox.push({ to, text: body });
+    dryRunOutbox.push({ to, text: body, channel_id: ch.channel_id });
     console.log(`[DRY RUN] reply to ${to}:\n${body}\n`);
     return;
   }
-  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
-  const token = process.env.ASSISTANT_WA_TOKEN;
   if (!phoneNumberId || !token) {
     console.error(
-      "[SamvaadikWA] ASSISTANT_PHONE_NUMBER_ID / ASSISTANT_WA_TOKEN not configured",
+      `[SamvaadikWA] no number/token for channel ${ch.channel_id} (shared = ASSISTANT_PHONE_NUMBER_ID / ASSISTANT_WA_TOKEN)`,
     );
     return;
   }
@@ -833,18 +880,17 @@ export async function sendAssistantWhatsAppText(to, text) {
  * messages to team members where we must not pretend a send worked: outside
  * the 24-hour window WhatsApp refuses free-text messages.
  */
-export async function sendAssistantTextStrict(to, text) {
+export async function sendAssistantTextStrict(to, text, channel = null) {
   const body =
     String(text || "")
       .trim()
       .slice(0, 4000) || "(empty message)";
+  const { phoneNumberId, token, channel: ch } = creds(channel);
   if (isDryRun()) {
-    dryRunOutbox.push({ to, text: body });
+    dryRunOutbox.push({ to, text: body, channel_id: ch.channel_id });
     console.log(`[DRY RUN] message to ${to}:\n${body}\n`);
     return { ok: true };
   }
-  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
-  const token = process.env.ASSISTANT_WA_TOKEN;
   if (!phoneNumberId || !token) {
     return { ok: false, error: "assistant number not configured" };
   }
@@ -896,8 +942,10 @@ export async function sendAssistantTemplate(
     buttonPayloads = [],
     language = "en",
     headerImageId = null, // a Meta media id, for templates with an IMAGE header
+    channel = null, // Phase 8: send from this number (default: current / shared)
   } = {},
 ) {
+  const { phoneNumberId, token, channel: ch } = creds(channel);
   const components = [];
   if (headerImageId) {
     components.push({
@@ -932,12 +980,11 @@ export async function sendAssistantTemplate(
       bodyParams,
       buttonPayloads,
       headerImageId,
+      channel_id: ch.channel_id,
     });
     console.log(`[DRY RUN] template to ${to}: ${text}\n`);
     return { ok: true, wamid: null };
   }
-  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
-  const token = process.env.ASSISTANT_WA_TOKEN;
   if (!phoneNumberId || !token) {
     return { ok: false, error: "assistant number not configured" };
   }
@@ -980,10 +1027,10 @@ export async function uploadAssistantMedia(
   buffer,
   mimeType,
   fileName = "photo",
+  channel = null,
 ) {
   if (isDryRun()) return { ok: true, mediaId: `dry-run-media-${Date.now()}` };
-  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
-  const token = process.env.ASSISTANT_WA_TOKEN;
+  const { phoneNumberId, token } = creds(channel);
   if (!phoneNumberId || !token) {
     return { ok: false, error: "assistant number not configured" };
   }
@@ -1017,21 +1064,21 @@ export async function uploadAssistantMedia(
  * ASSISTANT number. Only works inside the 24-hour window, like text.
  * Never throws. Returns { ok, wamid } or { ok:false, error, code }.
  */
-export async function sendAssistantImage(to, mediaId, caption = "") {
+export async function sendAssistantImage(to, mediaId, caption = "", channel = null) {
   const text = String(caption || "")
     .trim()
     .slice(0, 1024);
+  const { phoneNumberId, token, channel: ch } = creds(channel);
   if (isDryRun()) {
     dryRunOutbox.push({
       to,
       text: `[image ${mediaId}] ${text}`,
       image: mediaId,
+      channel_id: ch.channel_id,
     });
     console.log(`[DRY RUN] image to ${to}: [${mediaId}] ${text}\n`);
     return { ok: true };
   }
-  const phoneNumberId = process.env.ASSISTANT_PHONE_NUMBER_ID;
-  const token = process.env.ASSISTANT_WA_TOKEN;
   if (!phoneNumberId || !token) {
     return { ok: false, error: "assistant number not configured" };
   }
@@ -1069,14 +1116,16 @@ export async function sendAssistantImage(to, mediaId, caption = "") {
  * messages only within 24 hours of the person's last message, so this is what
  * decides between a normal message and a template later. Never throws.
  */
-export async function touchLastInbound(wa_id) {
+export async function touchLastInbound(wa_id, channel = null) {
   if (!wa_id) return;
   try {
+    // Phase 8: the 24-hour window is per number we talk from.
     await supabase
       .from("samvaadik_wa_links")
       .update({ last_inbound_at: new Date().toISOString() })
       .eq("wa_id", wa_id)
-      .eq("status", "active");
+      .eq("channel_id", pickChannel(channel).channel_id)
+      .in("status", ["active", "pending"]);
   } catch (err) {
     console.warn("[SamvaadikWA] touchLastInbound failed:", err.message);
   }

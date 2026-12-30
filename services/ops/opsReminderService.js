@@ -548,8 +548,13 @@ async function deliverHeld(row) {
   if (!payload?.wa_id) return { cancel: "nothing to send" };
   const r = await reachNumber(
     payload.wa_id,
-    { text: payload.text || undefined, template: payload.template || undefined, image: payload.image || undefined },
-    { queued: true },
+    {
+      text: payload.text || undefined,
+      template: payload.template || undefined,
+      image: payload.image || undefined,
+      imageChannelId: payload.imageChannelId || undefined,
+    },
+    { queued: true, owner_user_id: row.owner_user_id }, // Phase 8: on the team's number
   );
   return asOutcome(r);
 }

@@ -81,6 +81,20 @@ export const FEATURES = [
     tools: ["ops_weekly_report"],
   },
 
+  // Phase 8: the team on the business's own WhatsApp number. Built, but
+  // `built: false` on purpose: owners can't switch it themselves. We turn it
+  // on per business with a row in ops_features (see
+  // migrations/phase8_channels.sql); then Team -> Settings shows the
+  // "WhatsApp number" section.
+  {
+    key: "own_channel",
+    label: "Your own WhatsApp number for the team",
+    help: "Your team talks to the assistant on your own WhatsApp number instead of the Samvaadik number.",
+    phase: 8,
+    default: false,
+    built: false,
+  },
+
   // ── Later phases (not built yet: hidden, OFF) ─────────────────────────────
   {
     key: "systems",

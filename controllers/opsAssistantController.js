@@ -152,7 +152,16 @@ export async function onTeamMemberLinked(result, from) {
 }
 
 /** Plain-language messages for a team invite that could not be accepted. */
-export function teamInviteProblem(error) {
+export function teamInviteProblem(error, info = {}) {
+  // Phase 8: the business's team uses another number now
+  if (error === "WRONG_CHANNEL") {
+    return (
+      `Your team uses another WhatsApp number now: ${info.number}. ` +
+      (info.wa_me_link
+        ? `Tap this link and press Send: ${info.wa_me_link}`
+        : "Please send your invite code to that number.")
+    );
+  }
   const reason =
     {
       NOT_FOUND: "That invite code doesn't match any invite.",

@@ -15,6 +15,7 @@ import {
   clearSession,
 } from "../samvaadikWaService.js";
 import { cleanCap, cleanTime } from "./opsSettingsService.js";
+import { getTeamChannel } from "./opsChannelService.js";
 
 const NAME_MAX = 80;
 const MAX_STAFF = Number(process.env.OPS_MAX_STAFF) || 30;
@@ -121,7 +122,9 @@ export async function addStaff(owner_user_id, { name, phone, role }) {
   }
   // Never take over a number that is already used by a Samvaadik account
   // (except the owner adding their own number, as a manager)
-  const existingLink = await getLinkByWaId(wa);
+  // Phase 8: on the number this business's team uses (the same person may be
+  // on another business's team on that business's own number)
+  const existingLink = await getLinkByWaId(wa, await getTeamChannel(owner_user_id));
   const ownerAddingSelf =
     existingLink?.role === "owner" &&
     existingLink.user_id === owner_user_id &&

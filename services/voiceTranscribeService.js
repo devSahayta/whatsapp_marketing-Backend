@@ -16,6 +16,7 @@
 //   ELEVENLABS_API_KEY  ->  ElevenLabs Scribe (default, best for Indian languages)
 //   OPENAI_API_KEY      ->  OpenAI gpt-transcribe (used as the fallback)
 
+import { currentChannel } from "./ops/opsChannelService.js";
 import { USD_TO_INR_RATE } from "../config/creditConfig.js";
 
 const GRAPH_BASE = "https://graph.facebook.com/v21.0";
@@ -47,9 +48,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── Download from WhatsApp ───────────────────────────────────────────────────
 
-/** Downloads one audio message from Meta (assistant number's token). */
+/**
+ * Downloads one audio message from Meta, with the token of the number it was
+ * sent to (Phase 8: the shared assistant number or a business's own number).
+ */
 export async function fetchWhatsAppAudio(mediaId) {
-  const token = process.env.ASSISTANT_WA_TOKEN;
+  const token = currentChannel().token;
   if (!token || !mediaId)
     throw new VoiceError("download_failed", "missing token or media id");
   const { maxBytes } = cfg();

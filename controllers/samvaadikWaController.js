@@ -56,6 +56,35 @@ import { getBusinessName } from "../services/ops/opsService.js";
 import { resolveSender } from "../services/waIdentityService.js";
 import { reachOwner } from "../services/ops/opsNotifyService.js";
 import { getStaffById, recordConsent } from "../services/ops/opsService.js";
+import {
+  currentChannel,
+  prettyNumber,
+  sharedChannel,
+} from "../services/ops/opsChannelService.js";
+import {
+  handleSwitchReply,
+  notLiveText,
+} from "../services/ops/opsChannelSwitchService.js";
+
+/**
+ * Phase 8: what to say to someone who isn't linked. On the shared number they
+ * link from the dashboard; on a business's own number only that business's
+ * team is here.
+ */
+function notLinkedText() {
+  const channel = currentChannel();
+  if (!channel.isShared) {
+    return (
+      "This is a team assistant number. If you work here, ask your manager for an invite. " +
+      `For your own Samvaadik assistant, message the Samvaadik number (${prettyNumber(sharedChannel())}).`
+    );
+  }
+  return (
+    "This WhatsApp number isn't linked to a Samvaadik account yet. " +
+    "Open your Samvaadik dashboard → Integrations → WhatsApp Assistant " +
+    'to get a link code, then send "LINK XXXXXX" here.'
+  );
+}
 
 // ── Dashboard endpoints (Kinde-authed) ──────────────────────────────────────
 
@@ -534,6 +563,17 @@ export async function processAssistantInbound(value) {
     // know whether a normal text is allowed or a template is needed.
     await touchLastInbound(from);
 
+    // Phase 8: on a business's own number.
+    const channel = currentChannel();
+    if (!channel.isShared) {
+      if (channel.status !== "live") {
+        await sendAssistantWhatsAppText(from, notLiveText(channel));
+        return;
+      }
+      // asked to move to this number: YES / STOP
+      if (await handleSwitchReply(channel, from, message)) return;
+    }
+
     // Team members (staff / managers added from the Team page) are handled
     // separately and NEVER reach the marketing assistant below, which acts with
     // the owner's account. "LINK XXXXXX" messages are left to the link flow.
@@ -557,12 +597,7 @@ export async function processAssistantInbound(value) {
     if (["document", "image", "video"].includes(message.type)) {
       const link = await getLinkByWaId(from);
       if (!link) {
-        await sendAssistantWhatsAppText(
-          from,
-          "This WhatsApp number isn't linked to a Samvaadik account yet. " +
-            "Open your Samvaadik dashboard → Integrations → WhatsApp Assistant " +
-            'to get a link code, then send "LINK XXXXXX" here.',
-        );
+        await sendAssistantWhatsAppText(from, notLinkedText());
         return;
       }
       if (isContactFileDocument(message)) {
@@ -594,7 +629,7 @@ export async function processAssistantInbound(value) {
         bsuid: sender.bsuid,
       });
       if (result.error && result.role && result.role !== "owner") {
-        await sendAssistantWhatsAppText(from, teamInviteProblem(result.error));
+        await sendAssistantWhatsAppText(from, teamInviteProblem(result.error, result));
         return;
       }
       if (result.error) {
@@ -608,6 +643,7 @@ export async function processAssistantInbound(value) {
               "This number is registered as a team member, so it can't be linked as an account owner.",
             STAFF_NUMBER:
               "This number is on your team as staff. Change its role to Manager on the Team page first.",
+            OWNER_CODE_HERE: `This is a team number. Send your link code to the Samvaadik number (${result.number}) instead.`,
           }[result.error] || "That code isn't valid.";
         await sendAssistantWhatsAppText(
           from,
@@ -658,12 +694,7 @@ export async function processAssistantInbound(value) {
     // Any other message: this number must already be linked.
     const link = await getLinkByWaId(from);
     if (!link) {
-      await sendAssistantWhatsAppText(
-        from,
-        "This WhatsApp number isn't linked to a Samvaadik account yet. " +
-          "Open your Samvaadik dashboard → Integrations → WhatsApp Assistant " +
-          'to get a link code, then send "LINK XXXXXX" here.',
-      );
+      await sendAssistantWhatsAppText(from, notLinkedText());
       return;
     }
 

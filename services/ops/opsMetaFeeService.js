@@ -55,17 +55,23 @@ export function countryOf(wa_id) {
  * Called by reachNumber after a template went out. link = the person's link
  * row (user_id = the business). Never throws.
  */
-export async function recordTemplateSend({ link, wa_id, template_name, wamid }) {
+export async function recordTemplateSend({ link, wa_id, template_name, wamid, channel = null }) {
   try {
     const id = wamid || `dryrun:${randomUUID()}`; // dry run has no wamid
-    const { error } = await supabase.from("ops_template_sends").insert({
+    // Phase 8: from the business's own number Meta bills the business
+    // directly, so we never charge the fee (kept for counts only).
+    const own = channel && !channel.isShared;
+    const row = {
       owner_user_id: link.user_id,
       staff_id: link.staff_id || null,
       wa_id,
       template_name,
       wamid: id,
       country: countryOf(wa_id),
-    });
+    };
+    if (channel) row.channel_id = channel.channel_id;
+    if (own) Object.assign(row, { status: "not_billable", billable: false });
+    const { error } = await supabase.from("ops_template_sends").insert(row);
     if (error && error.code !== "23505") throw error;
     return id;
   } catch (err) {
